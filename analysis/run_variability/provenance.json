@@ -1,0 +1,27 @@
+{
+  "source": "evaluation/agent_results/_error_analysis/xwh_repeat_bootstrap_20261025",
+  "date": "2026-10-25",
+  "historical_script_sha256": "4a18be590a5cf60491c6b6e4aed46e00eaa299abf3ca291c0595400c1e5d743b",
+  "seed": 20261025,
+  "replicates": 10000,
+  "rng": "numpy.random.default_rng (PCG64)",
+  "files": {
+    "model_outcomes.csv": {
+      "original_sha256": "6ad5b96436b81909e1c691ffc4bb796dcd85fbd11a239c6695db1231aaf035d8",
+      "packaged_sha256": "ecdad1cd43096321c81b311cf0efca4284e9a7f7f0d403cc79c812ba301efbb1"
+    },
+    "task_stage1_outcomes.csv": {
+      "original_sha256": "9af78ca99a6497b01cc91fe7caf98998ed910dcf759431d83339b05affc19798",
+      "packaged_sha256": "18a809cf0474756ea15fa8285708f2409ce6b9c225c0b833b1adaef26a957941"
+    },
+    "bootstrap_results.csv": {
+      "original_sha256": "53145fc7a5e14bd77fefb33af56d876d89b03e11111dbb08480a4ffc52dd2ca8",
+      "packaged_sha256": "53145fc7a5e14bd77fefb33af56d876d89b03e11111dbb08480a4ffc52dd2ca8"
+    }
+  },
+  "normalization": "CSV line endings normalized to LF; values unchanged.",
+  "limitations": [
+    "RS Stage 1 outcomes for 26 revised tasks could not be independently verified locally in the historical analysis.",
+    "The 74 unchanged-task portions of SF1 and SF2 originate from different machines and times."
+  ]
+}

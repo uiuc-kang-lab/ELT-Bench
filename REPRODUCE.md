@@ -10,14 +10,15 @@ on Snowflake, Databricks and Amazon Redshift. It covers:
   (Section 4);
 - the transformation-only case study in Tables 7 and 8 (Section 5);
 - the mutation test of the Stage 2 verifier in Table 1 (Section 6);
-- the analysis programs behind Tables 6 and 10 (Section 7).
+- the analysis programs behind Tables 6 and 10 (Section 7);
+- the paired task-cluster bootstrap analysis in Table 9 (Section 8).
 
 ## 1. Before running an agent
 
 Complete the setup in the top-level [README](README.md) first:
 
 1. Docker, Conda and `psql` are installed.
-2. Airbyte runs locally through `abctl`. Our runs used Airbyte 1.5.1.
+2. Airbyte 1.5.1 runs locally through `abctl`.
 3. The **Elt** custom source is published, and
    `setup/airbyte/airbyte_credential.json` is filled in
    (`python setup/setup_airbyte.py`).
@@ -35,7 +36,7 @@ Complete the setup in the top-level [README](README.md) first:
 
 The generated inputs contain credentials. Do not commit them.
 
-The paper used the same warehouse configuration for every agent:
+Configure the warehouses as follows:
 
 | Warehouse | Configuration |
 |---|---|
@@ -66,36 +67,27 @@ python agents/run.py <runner> --destination {snowflake|databricks|redshift} [run
 
 **Settings that hold for all agents**
 
-- **Turn limit.** Each task is limited to 100 turns (`--max_turns 100`, the
-  default), with these differences:
-  - JoyAgent counts the tool calls of its execution agent.
-  - DeepAnalyze counts executed code blocks. A run also ends when the context
-    is full, because the history is never truncated or summarized.
-  - SWE-Agent has no turn limit. A task ends at its per-task cost limit
-    (`--cost-limit`, default 6.0 USD).
-- **Sync delay.** On Databricks and Redshift, the task prompt tells the agent
-  to wait at least one minute between Airbyte sync triggers. The runners add
-  this rule automatically.
-- **Reasoning effort.** We used each harness's default unless noted below:
+- **Turn limit.** 100 turns per task (`--max_turns 100`, the default). For
+  SWE-Agent, use the per-task cost limit instead (`--cost-limit`, default
+  6.0 USD).
+- **Reasoning effort.** Use the defaults:
 
 | Agent | Effort |
 |---|---|
-| Claude Agent (Opus 4.7) | `xhigh` (the CLI default for Opus 4.7, adaptive thinking) |
-| OpenHands, all models | `high` (the SDK default) |
-| JoyAgent | `high` (set explicitly) |
-| Codex Agent, SWE-Agent | No reasoning field is sent, so `gpt-5.4-2026-03-05` uses `none`. |
+| Claude Agent (Opus 4.7) | `xhigh` |
+| OpenHands, all models | `high` |
+| JoyAgent | `high` (set in the command below) |
+| Codex Agent, SWE-Agent | `none` |
 | DeepAnalyze | Not applicable |
 
 ### 2.2 Common runner options
 
 **Warehouse namespace**
 
-- **Snowflake:** all tasks of a run share one database (`--database`), with one
-  schema per task. Give each run its own database, for example
-  `--database openhands_gpt54`. The default is `elt`, and two runs that share a
-  database drop each other's schemas.
-- **Databricks and Redshift:** each run gets its own catalog (Databricks) or
-  database (Redshift), named after the experiment id. `--database` is optional.
+- **Snowflake:** give each run its own database with `--database`, for
+  example `--database openhands_gpt54`.
+- **Databricks and Redshift:** `--database` is optional. Each run gets its own
+  catalog (Databricks) or database (Redshift), named after the experiment id.
 
 **Experiment id and outputs**
 
@@ -105,17 +97,10 @@ python agents/run.py <runner> --destination {snowflake|databricks|redshift} [run
   `agents/<runner dir>/logs/`.
 - SWE-Agent writes outputs to `agents/output/` and trajectories to
   `agents/SWE-agent/trajectories/`.
-- Each task has a `result.json` with the final status, the number of turns and
-  the cost.
 
-**Task status and reruns**
+**Reruns**
 
-- A task the agent ended itself is kept. These statuses are kept:
-  - `success` and `error_max_turns` (all runners);
-  - `stuck` and `error_tool_parse` (OpenHands);
-  - `error_context_length` and `error_max_tokens` (DeepAnalyze).
-- A task cut short by infrastructure (API errors, crashes) is rerun the next
-  time you run the same command.
+- Running the same command again skips the tasks that already finished.
 - `--overwrite` reruns every task.
 
 **Task selection and parallelism**
@@ -132,16 +117,16 @@ Run the following from the repository root:
 # Base task image (Codex Agent, SWE-Agent, DeepAnalyze; base of the Claude and JoyAgent images)
 docker build -t elt-swe agents/SWE-agent/docker/elt-swe
 
-# Claude Agent (pins Claude Code CLI 2.1.119)
+# Claude Agent
 docker build -t elt-swe-claude agents/claude_agent/elt-swe-claude
 
-# OpenHands Agent (openhands-sdk, -tools and -agent-server 1.19.1)
+# OpenHands Agent
 docker build -t elt-swe-openhands agents/openhands/elt-swe-openhands
-# Kimi K3 variant: sends reasoning_content back on every turn (preserved thinking)
+# OpenHands Agent with Kimi K3
 docker build -t elt-swe-openhands:kimi-k3 \
   -f agents/openhands/elt-swe-openhands/Dockerfile.kimi-k3 agents/openhands/elt-swe-openhands
 
-# JoyAgent: task container with an MCP tool server, and the JoyAgent services
+# JoyAgent
 docker build -t elt-swe-joyagent agents/joyagent/elt-swe-joyagent
 docker build -t joyagent-genie agents/joyagent/genie
 
@@ -159,9 +144,9 @@ docker build --build-arg BASE_IMAGE=elt-swe-openhands:kimi-k3 \
 | Runner | Python | Install |
 |---|---|---|
 | `openhands` | 3.12 | `pip install -r agents/openhands/requirements.txt` (openhands-sdk 1.19.1) |
-| `claude` | 3.10+ (we used 3.14) | `pip install -r agents/claude_agent/requirements.txt` (we used claude-agent-sdk 0.2.162) |
-| `codex` | 3.12 | `pip install -r agents/codex_agent/requirements.txt` (exact pins: openai-agents 0.23.1, litellm 1.83.0) |
-| `swe` | 3.11 | `pip install -e agents/SWE-agent` plus the connectors below (we used SWE-agent 1.0.0, SWE-ReX 1.4.0, litellm 1.105.1) |
+| `claude` | 3.10+ | `pip install -r agents/claude_agent/requirements.txt` (claude-agent-sdk 0.2.162) |
+| `codex` | 3.12 | `pip install -r agents/codex_agent/requirements.txt` |
+| `swe` | 3.11 | `pip install -e agents/SWE-agent` plus the connectors below |
 | `joyagent`, `deepanalyze` | 3.12 | `pip install -r agents/<runner>/requirements.txt` plus the connectors below |
 
 **Connectors.** Runs on Databricks and Redshift also need
@@ -194,8 +179,7 @@ python agents/run.py openhands --destination snowflake --database openhands_kimi
   --model together_ai/moonshotai/Kimi-K3 --image elt-swe-openhands:kimi-k3-restricted
 ```
 
-OpenHands uses its built-in LLM-based condenser to manage the history. The
-default image is `elt-swe-openhands:restricted`.
+The default image is `elt-swe-openhands:restricted`.
 
 #### Claude Agent (Opus 4.7)
 
@@ -204,11 +188,7 @@ export CLAUDE_CODE_OAUTH_TOKEN=...      # from `claude setup-token`; or export A
 python agents/run.py claude --destination snowflake --database claude_opus
 ```
 
-- The Claude Code CLI runs inside the task container. Its version is pinned by
-  the image (2.1.119).
-- Claude uses the SDK's file tools and automatic context compaction. Your own
-  Claude Code settings, plugins and MCP servers are not loaded.
-- The default image is `elt-swe-claude:restricted`.
+The default image is `elt-swe-claude:restricted`.
 
 #### Codex Agent (GPT-5.4)
 
@@ -217,11 +197,7 @@ export OPENAI_API_KEY=...
 python agents/run.py codex --destination snowflake --database codex_gpt54
 ```
 
-- The default backend `--backend sdk` is the paper's configuration: the OpenAI
-  Agents SDK with the `shell` and `apply_patch` tools, running inside the task
-  container.
-- `--backend cli` runs the Codex CLI instead. A ChatGPT login cannot use
-  `gpt-5.4` with it, so it does not reproduce the paper.
+Use the default backend (`--backend sdk`).
 
 #### SWE-Agent (GPT-5.4)
 
@@ -229,19 +205,12 @@ python agents/run.py codex --destination snowflake --database codex_gpt54
 export OPENAI_API_KEY=...
 python agents/run.py swe --destination snowflake --database swe_gpt54 \
   --model gpt-5.4-2026-03-05 \
-  --completion-kwargs '{"_skip_responses_api_bridge": true}'
+  --completion-kwargs '{"_skip_responses_api_bridge": true}' \
+  --execution-timeout 3600
 ```
 
-- **`--completion-kwargs` is required with recent litellm.** litellm sends
-  GPT-5.4 calls that have function tools through its Responses-API bridge.
-  That bridge drops tool calls when the reply also contains text, and the
-  agent then stops after a few steps.
-- **Long commands.** SWE-Agent's default limit is 30 seconds per command, and
-  aiohttp caps each command at 300 seconds. Long Airbyte polls can therefore
-  kill the shell session. `--execution-timeout 3600` raises both limits. We
-  used it when we reran 15 Databricks tasks.
-- SWE-Agent keeps the 25 most recent observations
-  (`agents/SWE-agent/config/elt_fc.yaml`).
+Keep `--completion-kwargs` as shown. Recent litellm versions need it for
+GPT-5.4.
 
 #### JoyAgent (GPT-5.4)
 
@@ -253,15 +222,7 @@ python agents/run.py joyagent --destination snowflake --database joyagent_gpt54 
   --price-in 2.5 --price-out 15 --price-cached 0.25
 ```
 
-- JoyAgent runs its default plan-and-execute mode. The task tools are `bash`,
-  `read_file`, `write_file` and `edit_file`, served by an MCP server in the
-  task container.
-- GPT-5.4 rejects function tools combined with `reasoning_effort` on
-  `/chat/completions`, so `--responses-api` sends the calls to `/responses`.
-- The `--price-*` flags only compute `total_cost_usd`.
-- The paper uses the default variant. See
-  [agents/joyagent/README.md](agents/joyagent/README.md) for the patch applied
-  to JoyAgent and for the `--variant dataagent` option.
+See [agents/joyagent/README.md](agents/joyagent/README.md) for details.
 
 #### DeepAnalyze (DeepAnalyze-8B)
 
@@ -272,8 +233,7 @@ Deploy it as described in the
 
 - Serve the model under the name `DeepAnalyze-8B`.
 - Keep the model's own chat template.
-- Use a context of 131072 tokens. In our trials with a 32K context, runs ran
-  out of context early.
+- Use a context of 131072 tokens.
 
 ```bash
 # --base-url defaults to http://127.0.0.1:18000/v1
@@ -281,12 +241,7 @@ python agents/run.py deepanalyze --destination snowflake --database deepanalyze_
   --base-url http://<vllm-host>:<port>/v1
 ```
 
-- The model has no tool calls. The runner executes each `<Code>` block in the
-  task container (at most 100 blocks, 1800 seconds each) and returns the output
-  as the `execute` turn.
-- The run uses DeepAnalyze's API settings: temperature 0.4 and at most 32768
-  new tokens per generation.
-- See [agents/deepanalyze/README.md](agents/deepanalyze/README.md) for details.
+See [agents/deepanalyze/README.md](agents/deepanalyze/README.md) for details.
 
 ## 3. Evaluating a run (Tables 4, 7 and 8)
 
@@ -372,26 +327,24 @@ print(f"SR_DEL {len(passed) / 100:.2%}  SR_DT {matched / 202:.2%}")
 ```
 
 It also reports the mean LLM cost and the mean number of turns per task over
-the 100 tasks. A turn is one model call. Each runner records both values next
-to the task's `result.json`:
+the 100 tasks. A turn is one model call. Read both values per task from:
 
 | Runner | Model calls | Cost (USD) |
 |---|---|---|
-| `claude` | `num_turns` in `stats.json` | `total_cost_usd` in `stats.json`, as reported by the Claude Agent SDK |
-| `openhands` | Distinct `llm_response_id` values among the agent's `ActionEvent` and `MessageEvent` entries in `result.json`. Parallel tool calls share one response. | `total_cost_usd` in `stats.json` |
-| `codex` | `usage.requests` in `stats.json` | `total_cost_usd` in `stats.json`, priced with LiteLLM's price table |
+| `claude` | `num_turns` in `stats.json` | `total_cost_usd` in `stats.json` |
+| `openhands` | Distinct `llm_response_id` values among the agent's `ActionEvent` and `MessageEvent` entries in `result.json` | `total_cost_usd` in `stats.json` |
+| `codex` | `usage.requests` in `stats.json` | `total_cost_usd` in `stats.json` |
 | `swe` | `info.model_stats.api_calls` in the task's `.traj` file (`agents/SWE-agent/trajectories/`) | `info.model_stats.instance_cost` in the same file |
-| `joyagent` | `usage.llm_calls` in `stats.json` | `total_cost_usd` in `stats.json`, priced with the `--price-*` flags |
-| `deepanalyze` | `usage.llm_calls` in `stats.json` | Not recorded, because the model is self-hosted. The paper estimates it as (`usage.prompt_tokens` + `usage.completion_tokens`) × 0.20 USD per million tokens, Fireworks AI's rate for 4B–16B models. |
+| `joyagent` | `usage.llm_calls` in `stats.json` | `total_cost_usd` in `stats.json` |
+| `deepanalyze` | `usage.llm_calls` in `stats.json` | (`usage.prompt_tokens` + `usage.completion_tokens`) in `stats.json` × 0.20 USD per million tokens |
 
 If you rerun some tasks, count each task once and use its latest run. Do not
 add up the costs of earlier attempts.
 
 ## 5. Transformation-only case study (Tables 7 and 8)
 
-Tables 7 and 8 measure SR_DT with Stage 1 held fixed. In this study, each agent
-starts with the source tables already loaded and builds only the dbt models.
-Each agent runs for up to 100 turns per task.
+In this study, each agent starts with the source tables already loaded and
+builds only the dbt models.
 
 **Requirements**
 
@@ -419,9 +372,9 @@ python evaluation/eva.py --folder openhands_gpt54_tonly --db-type snowflake \
 
 **Benchmark versions.** The study uses six versions of the benchmark on
 Snowflake: the original ELT-Bench and the snapshots after Audit Stages 1
-to 5. The repairs are cumulative. Each version has its own data model
-definitions, schemas and ground truth. A task that did not change from one
-version to the next keeps the output from the previous version.
+to 5. Each version has its own data model definitions, schemas and ground
+truth. For a task that did not change from the previous version, reuse the
+output of the previous version.
 
 - **Table 7** reports SR_DT over all 202 data models for each version, for
   OpenHands Agent (GPT-5.4) and Claude Agent (Opus 4.7).
@@ -474,3 +427,17 @@ table.
 |---|---|---|
 | 6 | [analysis/warehouse_semantics/](analysis/warehouse_semantics/README.md) | Final SQL, trajectories and audit replays of Claude Agent (Opus 4.7) on 100 tasks on each warehouse. It counts the data models whose output-column errors were caused by a warehouse-specific semantic. |
 | 10 | [analysis/error_recovery/](analysis/error_recovery/README.md) | 500 trajectories from the runs in Table 4. It annotates failure episodes, verified recoveries and the decision turns needed to recover. |
+
+## 8. Run-to-run and cross-warehouse variability (Table 9)
+
+Run from the repository root using the bundled four-run pass/fail inputs:
+
+```bash
+python -m pip install -r analysis/run_variability/requirements.txt
+python analysis/run_variability/bootstrap.py
+```
+
+Output goes to `analysis/run_variability/reports/table9/`. For another run,
+choose a new directory with `--output-dir`. See
+[analysis/run_variability/README.md](analysis/run_variability/README.md)
+for input formats and commands using your own data.
