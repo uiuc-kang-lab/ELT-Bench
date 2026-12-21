@@ -335,6 +335,26 @@ class References(unittest.TestCase):
         self.assertNotEqual(receipt["archive_sha256"], receipt["sha256"])
         self.assertEqual(receipt["sha256"], hashlib.sha256(export.read_bytes()).hexdigest())
 
+    def test_api_capture_is_scoped_to_the_declared_source(self):
+        extra = self.root / "supplement"
+        wrong = extra / "postgres/tiny/source.csv"
+        wrong.parent.mkdir(parents=True)
+        wrong.write_text("identifier,cost\nwrong,0\nwrong,0\n")
+        export = extra / "custom_api/tiny/source.csv"
+        export.parent.mkdir(parents=True)
+        export.write_text("identifier,cost\n7,2.0\nNA,3.0\n")
+        with ExitStack() as stack:
+            receipt = stage_task(
+                Assets(self.root, stack, extra),
+                self.src,
+                "tiny",
+                self.counts,
+                config_file=self.config,
+            )["streams"]["source"]
+        self.assertEqual(receipt["origin"], "custom_api_export")
+        self.assertEqual(receipt["sha256"], hashlib.sha256(export.read_bytes()).hexdigest())
+        self.assertNotEqual(receipt["archive_sha256"], receipt["sha256"])
+
     def test_missing_flat_file_and_link(self):
         self.config.write_text(
             "flat_files: [{table: source, path: 'https://example.test?id=test', format: jsonl}]\n"

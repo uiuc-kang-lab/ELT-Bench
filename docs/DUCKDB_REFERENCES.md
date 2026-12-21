@@ -15,10 +15,13 @@ python evaluation/duckdb_sources.py --assets "$ASSETS" \
 
 The loader checks source assignments and row counts against the benchmark. It retains CSV fields as strings until reviewed SQL applies the intended types. Empty fields become SQL nulls. For MongoDB only, the stage also maps the missing-value markers in the benchmark’s [pandas import](../setup/mongo.py) to nulls. The receipt records this as `mongo-pandas-v1`. The staged representation keeps a column for an absent field and preserves nonmissing CSV text. It does not reproduce pandas numeric inference or a live MongoDB sync. JSONL and Parquet use DuckDB readers. Inspect each `inputs.json` for field names, source hashes and the staged database digest. Row counts alone cannot prove content equality.
 
-The optional `--supplement DIR` supports two operator-controlled inputs.
+The optional `--supplement DIR` accepts these private inputs.
 
 * `DIR/flat_files/<file-id>.<format>` supplies a **missing** flat file named by the checked-out configuration. Verify its origin separately.
-* `DIR/postgres/<task>/<stream>.csv` supplies a PostgreSQL `COPY ... TO STDOUT WITH (FORMAT CSV, HEADER TRUE)` export of an input table loaded with the benchmark DDL. This preserves PostgreSQL conversions such as single-precision rounding. The loader checks the header and row count and records both digests. Verify that the export came from the declared input. A matching header alone offers no such guarantee.
+* `DIR/postgres/<task>/<stream>.csv` supplies a typed export of a PostgreSQL table loaded with the benchmark DDL. Record whether you used PostgreSQL `COPY ... TO STDOUT WITH (FORMAT CSV, HEADER TRUE)` or captured the source connector's records. A single-precision value can have different decimal representations in these exports.
+* `DIR/custom_api/<task>/<stream>.csv` supplies the benchmark REST API's responses in the original CSV column order. Use the lower-case stream filename. Check every page and preserve identifiers and nulls. The server can change a value's representation when it parses the distributed CSV.
+
+For either CSV export, the loader verifies the header and row count and records both the original and export digests. Independently verify the origin, configuration and completeness of each capture before using it. An export only applies to its own source family. A staged digest describes the chosen representation. Use a separate pinned content reference from trusted end-to-end syncs to certify a live benchmark.
 
 ## 2. Use existing SQL as review material
 

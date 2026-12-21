@@ -168,19 +168,23 @@ class Assets:
                 h.update(block)
                 dest.write(block)
         try:
-            if self.supplement and family == "postgres":
-                normalized = self._extra(Path("postgres", *Path(member).parts[1:]))
+            if self.supplement and family in {"postgres", "custom_api"}:
+                # Use a separately captured source export only for its assigned family.
+                task, name = Path(member).parts[1:]
+                if family == "custom_api":
+                    name = name.casefold()
+                normalized = self._extra(Path(family, task, name))
                 if normalized.exists():
                     with (
                         local.open(encoding="utf-8-sig", newline="") as a,
                         normalized.open(encoding="utf-8-sig", newline="") as b,
                     ):
                         if next(csv.reader(a), None) != next(csv.reader(b), None):
-                            raise ValueError(f"PostgreSQL header does not match {member}")
+                            raise ValueError(f"{family} header does not match {member}")
                     yield (
                         normalized,
                         sha256(normalized),
-                        {"origin": "postgres_export", "archive_sha256": h.hexdigest()},
+                        {"origin": family + "_export", "archive_sha256": h.hexdigest()},
                     )
                     return
             yield local, h.hexdigest(), {}
@@ -254,7 +258,7 @@ def main(argv=None):
     parser.add_argument(
         "--supplement",
         type=Path,
-        help="Optional missing flat_files/<id>.<ext> and PostgreSQL COPY exports at postgres/<task>/<stream>.csv",
+        help="Optional missing flat files or captured source CSVs at {postgres,custom_api}/<task>/<stream>.csv",
     )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--only", help="Comma-separated task list. Defaults to the whole release.")
