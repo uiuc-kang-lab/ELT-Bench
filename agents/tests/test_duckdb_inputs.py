@@ -1,6 +1,8 @@
 """The six harnesses get the same task requirements and no reference solutions."""
 
 import ast
+import importlib.util
+import json
 import sys
 import tempfile
 import unittest
@@ -59,6 +61,38 @@ class DuckDBInputs(unittest.TestCase):
 
     def check(self):
         inputs.preflight(self.dest, self.release, ["trains"])
+
+    def test_setup_cli_keeps_private_airbyte_settings_out_of_the_checkout(self):
+        setup = self.dest.parent / "setup"
+        spec = importlib.util.spec_from_file_location("write_config", setup / "write_config.py")
+        command = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(command)
+        command.SCRIPT_DIR = setup
+        airbyte = self.dest.parent / "scoped.json"
+        destination = self.dest.parent / "definition.json"
+        airbyte.write_text(json.dumps({**self.settings, "unrelated": "never ship"}))
+        destination.write_text(json.dumps({"definition_id": self.identity}))
+        command.main(
+            [
+                "--destination",
+                "duckdb",
+                "--credential",
+                str(destination),
+                "--airbyte-credential",
+                str(airbyte),
+                "--dest",
+                str(self.dest),
+            ]
+        )
+        self.check()
+        config = (self.train / "config.yaml").read_text()
+        self.assertNotIn("never ship", config)
+        self.assertNotIn(str(airbyte), config)
+        self.assertEqual(
+            yaml.safe_load(config)["Airbyte"]["config"]["workspace_id"],
+            self.settings["workspace_id"],
+        )
+        self.assertFalse(list(self.dest.rglob("*.json")))
 
     def test_assignment(self):
         self.assertEqual(self.generate(), (1, self.dest))
