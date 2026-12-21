@@ -1006,29 +1006,25 @@ def get_youtube_analytics_video():
 
 @app.route('/zuora/invoice_item', methods=['GET'])
 def get_zuora_invoice_item():
-  df = pd.read_csv('./data/zuora/invoice_item.csv', keep_default_na=True)
-  data = df.to_dict(orient='records')  # Convert to list of dictionaries
+  data = load_csv('./data/zuora/invoice_item.csv')
   return jsonify(data)
 
 
 @app.route('/zuora/invoice_payment', methods=['GET'])
 def get_zuora_invoice_payment():
-  df = pd.read_csv('./data/zuora/invoice_payment.csv', keep_default_na=True)
-  data = df.to_dict(orient='records')  # Convert to list of dictionaries
+  data = load_csv('./data/zuora/invoice_payment.csv')
   return jsonify(data)
 
 
 @app.route('/zuora/refund_invoice_payment', methods=['GET'])
 def get_zuora_refund_invoice_payment():
-  df = pd.read_csv('./data/zuora/refund_invoice_payment.csv', keep_default_na=True)
-  data = df.to_dict(orient='records')  # Convert to list of dictionaries
+  data = load_csv('./data/zuora/refund_invoice_payment.csv')
   return jsonify(data)
 
 
 @app.route('/zuora/subscription', methods=['GET'])
 def get_zuora_subscription():
-  df = pd.read_csv('./data/zuora/subscription.csv', keep_default_na=True)
-  data = df.to_dict(orient='records')  # Convert to list of dictionaries
+  data = load_csv('./data/zuora/subscription.csv')
   return jsonify(data)
 
 
@@ -1340,8 +1336,7 @@ def get_marketo_campaign():
 
 @app.route('/marketo/program', methods=['GET'])
 def get_marketo_program():
-  df = pd.read_csv('./data/marketo/program.csv', keep_default_na=True)
-  data = df.to_dict(orient='records')  # Convert to list of dictionaries
+  data = load_csv('./data/marketo/program.csv')
   return jsonify(data)
 
 @app.route('/qualtrics/contact_mailing_list_membership', methods=['GET'])
