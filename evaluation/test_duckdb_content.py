@@ -112,6 +112,88 @@ class Content(unittest.TestCase):
                 _fingerprint(['{"s":1,"other field":2}']),
             )
 
+    def test_database_fast_path_preserves_all_hash_bits_and_number_tokens(self):
+        import eva_stage1_duckdb as receipts
+
+        cases = [
+            ['{"a":null,"B":"001","c":"🍁"}', '{"a":"na","B":"","c":"☃"}'],
+            ['{"x":false,"A":-0.030000,"B":-0}', '{"x":true,"A":1.00e-100,"B":9}'],
+            ['{"id":9007199254740993,"s":"a,b"}', '{"id":9007199254740992,"s":"é"}'],
+            ['{"B":-1e+350,"a":12345678901234567890.0001,"day":"2026-01-01"}'],
+            ['{"a1":1,"a2":2,"a3":3,"a4":4,"a5":5,"a6":6,"a7":7,"a8":8,"a9":9}'],
+        ]
+        sql = "select _airbyte_data::varchar from main._airbyte_raw_sample"
+        with duckdb.connect() as db:
+            for values in cases:
+                rows = values * 150
+                db.execute(
+                    "create or replace table _airbyte_raw_sample as select unnest(?) as _airbyte_data",
+                    [rows],
+                )
+                expected = _fingerprint(rows)
+                actual = receipts._database_fingerprint(db, sql, False, None)
+                self.assertEqual(actual, expected)
+                self.assertEqual(
+                    fingerprint_table(db, "sample", False, expected["columns"]), expected
+                )
+                self.assertIsNone(
+                    receipts._database_fingerprint(db, sql, False, ["no_such_column"])
+                )
+            # A persistent solver macro cannot supply the comparison digest.
+            db.execute("create macro sha256(x) as 'zero'")
+            db.execute("create macro regexp_replace(x,y,z) as '[]'")
+            self.assertEqual(receipts._database_fingerprint(db, sql, False, None), expected)
+
+    def test_database_layout_is_checked_beyond_the_sample(self):
+        import eva_stage1_duckdb as receipts
+
+        original = '{"id":33,"x":"text"}'
+        rows = [original] * 150
+        sql = "select _airbyte_data::varchar from main._airbyte_raw_sample"
+        with duckdb.connect() as db:
+            db.execute(
+                "create table _airbyte_raw_sample as select unnest(?) as _airbyte_data", [rows]
+            )
+            expected = _fingerprint(rows)
+            db.execute("insert into _airbyte_raw_sample values (?)", [original])
+            for last in (
+                '{"x":"text","ID":33}',
+                '{"id":33,"x":"te\\u0078t"}',
+                '{"id":null,"x":"text"}',
+                '{"id":33,"x":"\\u0001"}',
+                '{"id":33,"x":true}',
+            ):
+                db.execute("update _airbyte_raw_sample set _airbyte_data=? where rowid=150", [last])
+                self.assertIsNone(receipts._database_fingerprint(db, sql, False, None))
+                self.assertEqual(
+                    fingerprint_table(db, "sample", False), _fingerprint([*rows, last])
+                )
+            for invalid in (
+                '["33","text"]',
+                '{"id":33,"x":"text"}\\n',
+                '{"id":33,"x":"text"}\nfalse',
+                '{"id":033,"x":"text"}',
+                '{"id":NaN,"x":"text"}',
+                '{"id":1,"x":{}}',
+                '{"id":33,"x":"a","X":"text"}',
+                '{"id":33}',
+                None,
+            ):
+                db.execute(
+                    "update _airbyte_raw_sample set _airbyte_data=? where rowid=150", [invalid]
+                )
+                self.assertIsNone(receipts._database_fingerprint(db, sql, False, None))
+                with self.assertRaises((ValueError, TypeError)):
+                    fingerprint_table(db, "sample", False, expected["columns"])
+            db.execute("update _airbyte_raw_sample set _airbyte_data=? where rowid=150", [original])
+            self.assertEqual(fingerprint_table(db, "sample", False), _fingerprint([original] * 151))
+            db.execute(
+                """update _airbyte_raw_sample set _airbyte_data='{"id":34,"x":"text"}' where rowid=150"""
+            )
+            self.assertNotEqual(
+                fingerprint_table(db, "sample", False), _fingerprint([original] * 151)
+            )
+
     def test_only_trusted_loads_can_pin_missing_fields_per_row(self):
         import json
         import tempfile

@@ -194,13 +194,86 @@ def _from_columns(db, table, columns, mongo=False):
     return _summary(keys, n, total)
 
 
+class _Number(str):
+    """Distinguish numeric tokens from JSON strings in a layout sample."""
+
+
+def _database_fingerprint(db, sql, mongo, columns):
+    """Aggregate simple fixed-layout records in DuckDB without losing hash bits.
+
+    A regular expression with literal keys proves that each field is in its
+    exact canonical representation. Use the decoder if even one row differs.
+    The first sample only chooses a candidate layout, it never authorizes it.
+    """
+    sample = db.execute(sql + " LIMIT 128").fetchall()
+    if len(sample) < 128 or not sample[0][0] or len(sample[0][0]) > 2048:
+        return None
+    first = sample[0][0]
+    data = _record(first, mongo)
+    keys = tuple(columns or sorted(data))
+    obj = json.loads(first, parse_float=_Number, parse_int=_Number)
+    # RE2's replacement syntax supports up to nine captured values. Any
+    # ignored metadata, duplicate or unusual names also use the decoder.
+    if (
+        len(obj) > 9
+        or (len(obj) > 4 and not any(isinstance(v, _Number) for v in obj.values()))
+        or len(obj) != len(keys)
+        or set(keys) != data.keys()
+        or not all(re.fullmatch(r"[A-Za-z0-9_]+", name) for name in obj)
+    ):
+        return None
+    fields, positions = [], {}
+    for index, (name, value) in enumerate(obj.items(), 1):
+        group = "\\" + str(index)
+        if isinstance(value, _Number):
+            token = r"(-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
+            group = '"' + group + '"'
+        elif isinstance(value, bool):
+            token = "(true|false)"
+            group = '"' + group + '"'
+        else:
+            token = r'(null|"[^"\\\x00-\x1f]*")'
+        fields.append('"' + name + '":' + token)
+        positions[name.casefold()] = group
+    pattern = r"^\{" + ",".join(fields) + r"\}"
+    match = re.compile(pattern).fullmatch
+    if any(text is None or not match(text) for (text,) in sample):
+        return None
+    replacement = "[" + ",".join(positions[key] for key in keys) + "]"
+    # regexp_replace returns the input unchanged on a miss. Check *both*
+    # prefixes so an untrusted array cannot impersonate a successful match.
+    # Sum four unsigned words separately in DuckDB's 128-bit accumulators.
+    # Python recombines them with carry, matching the arbitrary-precision sum.
+    sums = ", ".join(
+        f"system.main.sum(('0x' || system.main.substr(h, {offset}, 16))::UBIGINT)"
+        for offset in (1, 17, 33, 49)
+    )
+    aggregate = f"""
+        WITH converted AS (
+            SELECT raw, system.main.regexp_replace(raw, ?, ?) AS encoded
+            FROM ({sql}) AS records(raw)
+        ), hashed AS (
+            SELECT CASE WHEN system.main.starts_with(raw, '{{') AND system.main.starts_with(encoded, '[')
+                        THEN system.main.sha256(encoded) END AS h FROM converted
+        )
+        SELECT system.main.count(*), system.main.count(h), {sums} FROM hashed
+    """
+    n, valid, *words = db.execute(aggregate, [pattern + r"\z", replacement]).fetchone()
+    if not n or n != valid:
+        return None
+    total = sum(word << (64 * i) for i, word in enumerate(reversed(words)))
+    return _summary(keys, n, total)
+
+
 def fingerprint_table(db, name, mongo, columns=None, *, sparse=False):
     table = "main." + identifier("_airbyte_raw_" + name)
     sql = f"SELECT _airbyte_data::VARCHAR FROM {table}"
-    rows = _values(db.execute(sql))
     if sparse:
-        return _sparse_fingerprint(rows, mongo)
-    return _fingerprint(rows, mongo, columns)
+        return _sparse_fingerprint(_values(db.execute(sql)), mongo)
+    fast = _database_fingerprint(db, sql, mongo, columns)
+    if fast is not None:
+        return fast
+    return _fingerprint(_values(db.execute(sql)), mongo, columns)
 
 
 def _receipt(stage, task, counts):
