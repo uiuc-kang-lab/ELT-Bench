@@ -34,3 +34,12 @@ analysis/*/data/
 analysis/*/prepared/
 analysis/*/runs/
 analysis/*/reports/
+
+# DuckDB sessions, reference builds and operator-only material
+/.state/
+/inputs_duckdb/
+/agents/output/
+*.duckdb
+*.duckdb.wal
+/gt_duckdb/
+/evaluation/gt_duckdb/

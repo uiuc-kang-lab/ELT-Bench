@@ -1,7 +1,7 @@
 # Unified ELT-Bench agents
 
-The Codex, Claude, OpenHands, and SWE-agent runners share one destination
-implementation. Select the data warehouse with:
+Codex, Claude, OpenHands, SWE-agent, JoyAgent and DeepAnalyze share the
+destination registry. Select a warehouse when launching a task.
 
 ```bash
 python agents/run.py codex --destination snowflake --only books
@@ -10,7 +10,22 @@ python agents/run.py openhands --destination redshift --only books
 python agents/run.py swe --destination snowflake --only books
 ```
 
-Supported destinations are `snowflake`, `databricks`, and `redshift`.
+Supported destinations are `snowflake`, `databricks`, `redshift` and `duckdb`.
+
+For **DuckDB**, follow the [operator guide](../docs/DUCKDB.md). A full
+ELT run needs a dedicated Airbyte worker mount and a reference policy.
+Check the generated assignments without inference first.
+
+```bash
+python agents/run.py codex --destination duckdb --limit 0 --dry-run
+```
+
+Use `--test_path` if your generated inputs are outside the default directory.
+DuckDB keeps one database per run, task and attempt. An interrupted run
+requires an explicit resume or a fresh attempt. Keep the grading files and
+prior attempts outside the solver workspace.
+
+## Cloud destinations
 
 Install the selected runner and all destination connectors:
 
@@ -44,12 +59,13 @@ By default, each destination uses its generated input and benchmark folders:
 | Snowflake | `inputs/` | `elt-bench/snowflake/` |
 | Databricks | `inputs_databricks/` | `elt-bench/databricks/` |
 | Redshift | `inputs_redshift/` | `elt-bench/redshift/` |
+| DuckDB | `inputs_duckdb/` | `elt-bench/snowflake/` |
 
-Use `--test_path` or `--elt_bench` to override these paths. Use
-`--credential /path/to/credential.json` to override the credential JSON in
-each generated task directory.
+Use `--test_path` or `--elt_bench` to override these paths. For cloud
+destinations, `--credential /path/to/credential.json` overrides the credential
+JSON in each generated task directory.
 
-Before a task starts, the runner reads that task's `config.yaml` and resets
+Before a cloud task starts, the runner reads its `config.yaml` and resets
 the configured namespace. The separate `*_credential.json` file is used by
 the host-side reset and is not copied into the agent workspace; the generated
 `config.yaml` still contains the connection values required to build the
@@ -62,7 +78,7 @@ Each agent can also be run directly from its own directory. Run its `run.py
 selection, and overwrite options. The Codex, Claude and OpenHands runners
 write results to `<agent dir>/output/` and logs to `<agent dir>/logs/`.
 
-Those three runners share these behaviors:
+Those three runners share the following cloud behaviors.
 
 - `--database NAME`: one shared database (Snowflake; default `elt`) with one
   schema per task, the layout the evaluator expects.

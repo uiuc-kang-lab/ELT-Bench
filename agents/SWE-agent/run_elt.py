@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import chdir
+import json
 import shutil
 import subprocess
 import sys
@@ -18,6 +20,8 @@ AGENTS_DIR = SWE_ROOT.parent
 if str(AGENTS_DIR) not in sys.path:
     sys.path.insert(0, str(AGENTS_DIR))
 
+from common import duckdb_runtime  # noqa: E402
+from common.duckdb_store import write_record  # noqa: E402
 from common import (  # noqa: E402
     adapt_prompt,
     default_database,
@@ -65,8 +69,94 @@ def set_task_namespace(config_path: Path, destination: str, task: str, database:
         yaml.safe_dump(config, f, sort_keys=False)
 
 
+# Keep completed tool or budget exits eligible for grading. Infrastructure
+# failures (including autosubmitted API errors) leave an interrupted attempt.
+TERMINAL = frozenset({"submitted", "exit_cost", "exit_context", "exit_format", "exit_command"})
+
+
+def duckdb_config(args, mount: duckdb_runtime.Mount, workspace: Path) -> dict:
+    config = _adapt_strings(
+        yaml.safe_load((SWE_ROOT / "config/elt_fc.yaml").read_bytes()), "duckdb"
+    )
+    config["agent"]["model"] = {
+        "name": args.model,
+        "per_instance_cost_limit": args.cost_limit,
+    }
+    if args.completion_kwargs:
+        config["agent"]["model"]["completion_kwargs"] = json.loads(args.completion_kwargs)
+    if args.execution_timeout:
+        config["agent"]["tools"]["execution_timeout"] = args.execution_timeout
+    config["env"] = {
+        "repo": {"type": "preexisting", "repo_name": "workspace"},
+        "deployment": {
+            "type": "docker",
+            "image": mount.image,
+            "docker_args": [
+                "--network=elt-docker_elt_network",
+                "-v", f"{workspace}:/workspace:ro",
+                "-v", f"{workspace}/elt:/workspace/elt",
+                *mount.docker_args,
+            ],
+        },
+    }
+    config["problem_statement"] = {"type": "empty", "id": workspace.name}
+    config["output_dir"] = str(mount.handle.directory / "swe-results")
+    return config
+
+
+def run_duckdb_session(config: dict) -> str:
+    from sweagent.run.hooks.abstract import RunHook
+    from sweagent.run.run_single import RunSingle, RunSingleConfig
+
+    class ExitStatus(RunHook):
+        status = None
+
+        def on_instance_completed(self, *, result):
+            self.status = result.info.get("exit_status")
+
+    with chdir(SWE_ROOT):
+        run = RunSingle.from_config(RunSingleConfig.model_validate(config))
+        hook = ExitStatus()
+        run.add_hook(hook)
+        try:
+            run.run()
+        finally:
+            run.env.close()
+    status = hook.status or "interrupted"
+    if status.startswith("submitted (") and status.endswith(")"):
+        status = status[len("submitted ("):-1]
+    return status
+
+
+def run_duckdb(args, warehouse, inputs: Path) -> int:
+    if args.dry_run:
+        return 0
+    if args.execution_timeout and args.execution_timeout > 300:
+        # Same process-local aiohttp override as sweagent_long_commands.py.
+        import aiohttp.client
+
+        aiohttp.client.DEFAULT_TIMEOUT = aiohttp.ClientTimeout(total=None, sock_connect=30)
+    warehouse.declare()
+    root = Path(args.output_dir).expanduser().resolve() / warehouse.run
+    for task in warehouse.tasks:
+        folder = root / task
+        result = folder / "swe/result.json"
+        if result.exists() and not args.overwrite and not warehouse.resume:
+            warehouse.verify_previous(inputs / task, folder, result)
+            print(f"SKIP {task} (verified result)")
+            continue
+        with duckdb_runtime.workspace(
+            warehouse, inputs / task, folder, args.overwrite, result, TERMINAL
+        ) as mount:
+            status = run_duckdb_session(duckdb_config(args, mount, folder))
+            result.parent.mkdir(mode=0o700, exist_ok=True)
+            write_record(result, {"task": task, "status": status, "finished": status in TERMINAL})
+    return 0
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    duckdb_runtime.add_warehouse_args(parser, has_dry_run=True)
     parser.add_argument("--destination", choices=destination_choices(), default="snowflake")
     parser.add_argument("--model", default="claude-3-5-sonnet-20241022")
     parser.add_argument("--suffix", default="eltbench")
@@ -118,6 +208,11 @@ def main(argv: list[str] | None = None) -> int:
     if not benchmark_root.is_dir():
         raise SystemExit(f"elt-bench dir not found: {benchmark_root}")
 
+    experiment = f"swe-{args.model.split('/')[-1]}-{args.suffix}-{args.destination}"
+    warehouse = duckdb_runtime.plan_for(args, "swe", experiment, inputs_root, benchmark_root)
+    if warehouse:
+        return run_duckdb(args, warehouse, inputs_root)
+
     tasks = sorted(path.name for path in benchmark_root.iterdir() if path.is_dir())
     if args.only:
         selected = {name.strip() for name in args.only.split(",") if name.strip()}
@@ -125,7 +220,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.limit > 0:
         tasks = tasks[: args.limit]
 
-    experiment = f"swe-{args.model.split('/')[-1]}-{args.suffix}-{args.destination}"
     # Same layout as the other runners: one schema per task inside a database
     # (Redshift) / catalog (Databricks) per run, or the shared Snowflake "elt".
     database = args.database or default_database(args.destination, experiment)

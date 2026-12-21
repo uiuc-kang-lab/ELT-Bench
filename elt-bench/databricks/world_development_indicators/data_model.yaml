@@ -11,7 +11,7 @@ models:
       - name: average_adolescent_fertility_rate
         description: The average adolescent fertility rate of the country.
       - name: lowest_value_indicator_HPS_1960_to_1965
-        description: The lowest value of the indicator belongs to 'Health: Population: Structure' in the period 1960 to 1965.
+        description: "The lowest value of the indicator belongs to 'Health: Population: Structure' in the period 1960 to 1965."
       - name: number_of_footnotes_1980
         description: The number of footnotes have been made in year 1980 in the country, replace NULL values with 0.
       - name: percentage_increase_Adolescent_1960_to_1961

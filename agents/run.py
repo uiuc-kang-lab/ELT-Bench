@@ -17,7 +17,7 @@ RUNNERS = {
     "joyagent": AGENTS_DIR / "joyagent/run.py",
     "deepanalyze": AGENTS_DIR / "deepanalyze/run.py",
 }
-DESTINATIONS = ("snowflake", "databricks", "redshift")
+DESTINATIONS = ("snowflake", "databricks", "redshift", "duckdb")
 
 
 def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, list[str]]:

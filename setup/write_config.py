@@ -5,10 +5,13 @@ from pathlib import Path
 
 import yaml
 
-
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 DESTINATIONS = {
+    "duckdb": {
+        "default_dest": SCRIPT_DIR.parent / "inputs_duckdb",
+        "credential": SCRIPT_DIR / "destination/duckdb_credential.json",
+    },
     "snowflake": {
         "default_dest": SCRIPT_DIR.parent / "inputs",
         "credential": SCRIPT_DIR / "destination/snowflake_credential.json",
@@ -81,6 +84,11 @@ def parse_args(argv=None):
         type=Path,
         help="Credential JSON; defaults to setup/destination/<destination>_credential.json",
     )
+    parser.add_argument(
+        "--airbyte-credential",
+        type=Path,
+        help="Private, task-scoped Airbyte settings for generated workspaces",
+    )
     return parser.parse_args(argv)
 
 
@@ -98,9 +106,9 @@ def select_fields(credentials, fields, credential_path):
     return {output: credentials[source] for output, source in fields.items()}
 
 
-def generate_inputs(destination, dest=None, credential_path=None):
+def generate_inputs(destination, dest=None, credential_path=None, *, airbyte_credential=None):
     spec = DESTINATIONS[destination]
-    source = SCRIPT_DIR.parent / "elt-bench" / destination
+    source = SCRIPT_DIR.parent / "elt-bench" / ("snowflake" if destination == "duckdb" else destination)
     shared_schemas = SCRIPT_DIR.parent / "elt-bench" / "schemas"
     dest = Path(dest) if dest is not None else spec["default_dest"]
     credential_path = (
@@ -115,7 +123,19 @@ def generate_inputs(destination, dest=None, credential_path=None):
         )
 
     destination_credentials = load_json(credential_path)
-    airbyte_credentials = load_json(SCRIPT_DIR / "airbyte/airbyte_credential.json")
+    airbyte_credentials = load_json(
+        Path(airbyte_credential) if airbyte_credential else SCRIPT_DIR / "airbyte/airbyte_credential.json"
+    )
+    if destination == "duckdb":
+        import sys
+
+        sys.path.insert(0, str(SCRIPT_DIR.parent / "agents"))
+        try:
+            from common.duckdb_inputs import generate
+        finally:
+            sys.path.pop(0)
+        return generate(source, dest, destination_credentials["definition_id"], airbyte_credentials)
+
     missing_config_fields = sorted(
         set(spec["config_fields"]) - destination_credentials.keys()
     )
@@ -171,6 +191,7 @@ def generate_inputs(destination, dest=None, credential_path=None):
         shutil.copytree(
             SCRIPT_DIR.parent / "documentation",
             output_directory / "documentation",
+            ignore=shutil.ignore_patterns("destination_duckdb.md"),
         )
         shutil.copy(SCRIPT_DIR / "check_job_status.py", output_directory)
         elt_directory = output_directory / "elt"
@@ -186,6 +207,7 @@ def main(argv=None):
         destination=args.destination,
         dest=args.dest,
         credential_path=args.credential,
+        airbyte_credential=args.airbyte_credential,
     )
     print(f"Generated {count} {args.destination} input bundles in {dest}")
 

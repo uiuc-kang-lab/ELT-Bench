@@ -1,0 +1,6 @@
+# Standalone evaluation, with no cloud warehouse SDKs.
+duckdb>=1.4.2,<1.6
+sqlglot>=27,<31
+pandas>=2,<4
+numpy>=1.26
+PyYAML>=6,<7

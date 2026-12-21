@@ -2,8 +2,8 @@
 
 The task's generated ``config.yaml`` is the source of truth for database and
 schema names.  Credentials are loaded from a host-side JSON file when present,
-then overlaid on the destination config.  Agent runners should call
-``prepare_destination`` before copying task files into their workspace.
+then overlaid on the destination config. Cloud runners call ``prepare_destination``
+before starting a task. A DuckDB run uses its own attempt directory.
 """
 
 from __future__ import annotations
@@ -30,6 +30,13 @@ class DestinationSpec:
 
 
 DESTINATIONS: dict[str, DestinationSpec] = {
+    "duckdb": DestinationSpec(
+        name="duckdb",
+        display_name="DuckDB",
+        inputs_dir="inputs_duckdb",
+        benchmark_dir="elt-bench/snowflake",
+        sync_delay_seconds=0,
+    ),
     "snowflake": DestinationSpec(
         name="snowflake",
         display_name="Snowflake",
@@ -94,6 +101,10 @@ def resolve_benchmark_path(destination: str, path: str | Path | None = None) -> 
 
 def adapt_prompt(text: str, destination: str) -> str:
     """Adapt a Snowflake/Databricks/Redshift benchmark prompt."""
+    if destination == "duckdb":
+        from .duckdb_inputs import adapt
+
+        return adapt(text)
     spec = get_destination(destination)
     text = re.sub(r"\b(?:Snowflake|Databricks|Redshift)\b", spec.display_name, text)
 
@@ -231,6 +242,8 @@ def prepare_destination(
     namespace is recreated as a zero-copy clone of the same-named schema in
     that database, so the agent starts with the source tables loaded.
     """
+    if destination == "duckdb":
+        raise ValueError("Use the DuckDB attempt manager for local files")
     task_input_dir = Path(task_input_dir).expanduser().resolve()
     config = _load_destination_config(destination, task_input_dir, credential_path)
 

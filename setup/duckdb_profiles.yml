@@ -1,0 +1,10 @@
+elt_environment:
+  target: development
+  outputs:
+    development:
+      type: duckdb
+      path: /duckdb/warehouse.duckdb
+      schema: elt_models
+      threads: 1
+      settings:
+        TimeZone: UTC

@@ -51,6 +51,14 @@ class NetworkPolicyTests(unittest.TestCase):
         self.assertEqual(self.discover_mock.call_count, 1)
         self.assertNotIn(SECRET, json.dumps(actual.to_dict()))
 
+    def test_duckdb_adds_no_warehouse_or_storage_endpoint(self):
+        self.config["duckdb"] = {"config": {"schema": "main", "destination_path": "/local/assigned"}}
+        result = self.build(destination="duckdb")
+        self.discover_mock.assert_not_called()
+        self.assertEqual(result.direct_tcp_endpoints, [("elt-postgres", 5432), ("mongo-a", 27017), ("mongo-b", 27018)])
+        self.assertEqual(set(result.http_endpoints), {("airbyte", 80), ("elt-localstack", 4566), ("drive.google.com", 443), ("api.together.xyz", 443), ("api.together.ai", 443)})
+        self.assertNotIn("/local/", json.dumps(result.to_dict()))
+
     def test_kimi_uses_selected_together_provider_not_model_owner(self):
         result = self.build(model="together_ai/moonshotai/Kimi-K3", transform_only=True)
         self.assertIn(("api.together.xyz", 443), result.http_endpoints)
