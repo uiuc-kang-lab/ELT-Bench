@@ -30,6 +30,16 @@ class WarehouseStorage(unittest.TestCase):
     def read(self, attempt=None):
         return read_snapshot(self.store, "run", "trains", attempt)
 
+    def test_reader_uses_the_reference_build_time_zone(self):
+        path = self.local / DATABASE
+        with duckdb.connect(str(path)) as db:
+            db.execute("CREATE TABLE times AS SELECT '2021-07-01 00:30:00+00'::TIMESTAMPTZ AS t")
+        with open_read_only(path) as db:
+            row = db.execute(
+                "SELECT current_setting('TimeZone'), t::DATE::VARCHAR FROM times"
+            ).fetchone()
+            self.assertEqual(row, ("UTC", "2021-07-01"))
+
     def test_retains_database_and_separates_new_attempts(self):
         with self.start() as first:
             self.assertEqual(first.destination_path, f"/local/{first.work.name}/warehouse.duckdb")

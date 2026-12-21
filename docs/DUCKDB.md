@@ -4,6 +4,8 @@
 
 DuckDB shares the 100 task descriptions, 835 source assignments and 202 output contracts from the Snowflake task directory. It has its own destination, database file, load receipts and reference policy. The three published cloud benchmarks retain their own configuration and defaults.
 
+The DuckDB reference builder, dbt profile and read-only grader all use UTC. Keep this setting when upgrading an existing profile. Converting a timestamp with a time zone to a date can otherwise shift an event across midnight on a different host.
+
 > **Operator guide.** Keep reference data, evaluation code, run history, operator credentials and reviewed SQL outside worker mounts. Use the generated task directory for the solver. Keep each Airbyte workspace and worker volume isolated from other studies.
 
 ## 1. Test the warehouse offline

@@ -6,3 +6,5 @@ elt_environment:
       path: /duckdb/warehouse.duckdb
       schema: elt_models
       threads: 1
+      settings:
+        TimeZone: UTC

@@ -74,7 +74,7 @@ def open_read_only(path: Path):
     import duckdb
 
     validate_file(path)
-    return duckdb.connect(
+    db = duckdb.connect(
         str(path),
         read_only=True,
         config={
@@ -84,6 +84,14 @@ def open_read_only(path: Path):
             "threads": "1",
         },
     )
+    try:
+        # Match the reference builder and dbt even on a host in a different
+        # time zone. DuckDB exposes this setting after the connection opens.
+        db.execute("SET TimeZone='UTC'")
+    except Exception:
+        db.close()
+        raise
+    return db
 
 
 @dataclass(frozen=True)

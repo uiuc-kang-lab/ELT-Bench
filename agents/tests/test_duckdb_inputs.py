@@ -132,6 +132,8 @@ class DuckDBInputs(unittest.TestCase):
             (self.release / "trains/data_model.yaml").read_bytes(),
         )
         self.assertNotIn("destination_path", text)
+        profile = yaml.safe_load((self.train / "profiles.yml").read_text())["elt_environment"]
+        self.assertEqual(profile["outputs"][profile["target"]]["settings"]["TimeZone"], "UTC")
 
     def test_reject_cross_task_data_and_untrusted_paths(self):
         self.generate()
