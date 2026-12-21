@@ -60,3 +60,43 @@ class Content(unittest.TestCase):
                 _from_columns(db, "test", ["id", "space name"]),
                 fingerprint_table(db, "test", False),
             )
+
+    def test_pinned_reuse_never_rescans_unchanged_or_skips_changed_content(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        import eva_stage1_duckdb as receipts
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        dbfile = root / "trains.duckdb"
+        counts = {"trains": {"train": 2}}
+        with duckdb.connect(str(dbfile)) as db:
+            db.execute(
+                "create table _airbyte_raw_train as select json_object('id',i) _airbyte_data from range(2) r(i)"
+            )
+        record = receipts.build(root, ["trains"], counts, staged=False, version="1")
+        manifest = root / "earlier.json"
+        manifest.write_text(json.dumps(record))
+        pin = receipts.sha256(manifest)
+
+        def repeat(pin, staged=False):
+            return receipts.build(
+                root, ["trains"], counts, staged=staged, version="2", reuse=manifest, reuse_pin=pin
+            )
+
+        with patch.object(receipts, "fingerprint_table", wraps=receipts.fingerprint_table) as run:
+            self.assertEqual(record["tasks"], repeat(pin)["tasks"])
+            run.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "digest"):
+                repeat("1" * 64)
+            with self.assertRaisesRegex(ValueError, "source kind"):
+                repeat(pin, True)
+            with duckdb.connect(str(dbfile)) as db:
+                db.execute("update _airbyte_raw_train set _airbyte_data=json_object('id',900)")
+            after = repeat(pin)
+            run.assert_called_once()
+            self.assertNotEqual(
+                after["tasks"]["trains"]["streams"], record["tasks"]["trains"]["streams"]
+            )

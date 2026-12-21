@@ -153,7 +153,7 @@ def _receipt(stage, task, counts):
     return path, meta
 
 
-def task_fingerprints(root, task, counts, staged):
+def task_fingerprints(root, task, counts, staged, previous=None):
     """Compute a complete inventory before publishing any stream for a task."""
     import yaml
 
@@ -176,6 +176,14 @@ def task_fingerprints(root, task, counts, staged):
         if path.is_symlink():
             raise ValueError("Unexpected database link")
         before = sha256(path)
+    if previous is not None and before == previous["source_sha256"]:
+        # The file bytes, source assignment, rule, probe, and engine were
+        # independently checked. Still reject a newly created WAL.
+        with open_read_only(path):
+            pass
+        if sha256(path) != before:
+            raise ValueError(f"Input database changed for {task}")
+        return previous
     with open_read_only(path) as db:
         if not staged:
             names = db.execute("""select lower(table_name) from information_schema.tables
@@ -197,13 +205,29 @@ def task_fingerprints(root, task, counts, staged):
     return {"source_sha256": before, "config_sha256": sha256(config), "streams": streams}
 
 
-def build(root, tasks, counts, *, staged, version):
+def build(root, tasks, counts, *, staged, version, reuse=None, reuse_pin=None):
     if not version.strip() or not tasks:
         raise ValueError("A named release and tasks are required")
     entries = {}
+    previous = {}
+    if reuse is not None:
+        meta = load(reuse, reuse_pin, tasks, counts)
+        if (
+            meta.get("origin") != ("staged" if staged else "airbyte")
+            or meta.get("duckdb") != duckdb.__version__
+        ):
+            raise ValueError("Reusing content requires the same source kind and DuckDB version")
+        previous = meta["tasks"]
     for task in tasks:
-        entries[task] = task_fingerprints(root, task, counts[task], staged)
-        print(task, len(entries[task]["streams"]), "streams", flush=True)
+        old = previous.get(task)
+        entries[task] = task_fingerprints(root, task, counts[task], staged, old)
+        print(
+            task,
+            len(entries[task]["streams"]),
+            "streams",
+            "verified unchanged" if entries[task] is old else "computed",
+            flush=True,
+        )
     return {
         "warehouse": "duckdb",
         "version": version,
@@ -277,14 +301,28 @@ def main(argv=None):
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--version", required=True)
     p.add_argument("--only")
+    p.add_argument(
+        "--reuse", type=Path, help="Previous compatible manifest for unchanged input files"
+    )
+    p.add_argument("--reuse-sha256", help="Required expected digest of the previous manifest")
     args = p.parse_args(argv)
+    if bool(args.reuse) != bool(args.reuse_sha256):
+        p.error("Supply --reuse and --reuse-sha256 together")
     counts = json.loads((HERE / "table.json").read_bytes())
     tasks = selected(args.only, counts)
     output = private_root(args.output)
     root = private_root(args.sources or args.trusted_dir)
     if args.output.is_symlink() or output.exists() or output.is_relative_to(root):
         raise FileExistsError("Choose a new reference path outside the input directory")
-    data = build(root, tasks, counts, staged=bool(args.sources), version=args.version)
+    data = build(
+        root,
+        tasks,
+        counts,
+        staged=bool(args.sources),
+        version=args.version,
+        reuse=args.reuse,
+        reuse_pin=args.reuse_sha256,
+    )
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
         pending = Path(tmp) / "content.json"
