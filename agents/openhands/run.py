@@ -81,6 +81,7 @@ AGENTS_DIR = AGENT_DIR.parent
 if str(AGENTS_DIR) not in sys.path:
     sys.path.insert(0, str(AGENTS_DIR))
 
+from common import duckdb_runtime  # noqa: E402
 from common import (  # noqa: E402
     TRANSFORM_TASK_INSTRUCTION,
     adapt_prompt,
@@ -271,6 +272,7 @@ def ensure_container(
     env_extra: dict[str, str] | None = None,
     image: str = IMAGE_NAME,
     network_guard: ContainerNetworkGuard | None = None,
+    mount: duckdb_runtime.Mount | None = None,
 ) -> None:
     """(Re)create a fresh ELT container running the OpenHands agent-server.
 
@@ -312,6 +314,7 @@ def ensure_container(
         "docker", "run", "-d", "--rm",
         "--name", container_name,
         "--network", NETWORK_NAME,
+        *(mount.docker_args if mount else []),
         *(network_guard.docker_security_args if network_guard else []),
         # Run as the host user so files the agent creates stay host-owned
         # (editable, and removable by --overwrite).
@@ -539,12 +542,14 @@ async def run_task(
     source_database: str | None = None,
     network_access: str = "restricted",
     network_allow: tuple[str, ...] = (),
+    warehouse: duckdb_runtime.Runtime | None = None,
 ) -> None:
+    duckdb_runtime.require_task(destination, warehouse, db, experiment_id)
     instance_id = f"{experiment_id}/{db}"
     out_dir = output_root / instance_id
     result_path = out_dir / "openhands" / "result.json"
 
-    if result_path.exists() and not overwrite:
+    if result_path.exists() and not overwrite and not (warehouse and warehouse.resume):
         # Keep attempts the agent itself ended; rerun ones cut short by
         # infrastructure (API errors, crashes), which would otherwise be
         # skipped forever.
@@ -556,12 +561,15 @@ async def run_task(
         require_matching_network_policy(previous, network_access, network_allow)
         status = previous.get("status") or ("success" if previous.get("finished") else None)
         if status in KEEP_STATUSES:
+            if warehouse:
+                warehouse.verify_previous(inputs_root / db, out_dir, result_path)
             logger.info("Skipping %s (result exists, status=%s)", instance_id, status)
             return
         logger.info("Rerunning %s (previous status=%s)", instance_id, status)
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if not warehouse:
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
 
     db_ts = datetime.datetime.now().strftime("%Y%m%d@%H%M%S")
     db_log_path = LOG_DIR / f"{experiment_id}-{db}-{db_ts}.log"
@@ -573,23 +581,27 @@ async def run_task(
     logger.info("=== Running %s (log: %s) ===", instance_id, db_log_path)
 
     try:
-        await _run_task_body(
-            db=db,
-            destination=destination,
-            credential=credential,
-            database=database,
-            instance_id=instance_id,
-            experiment_id=experiment_id,
-            out_dir=out_dir,
-            result_path=result_path,
-            inputs_root=inputs_root,
-            model=model,
-            max_turns=max_turns,
-            image=image,
-            source_database=source_database,
-            network_access=network_access,
-            network_allow=network_allow,
-        )
+        with duckdb_runtime.workspace(
+            warehouse, inputs_root / db, out_dir, overwrite, result_path, KEEP_STATUSES,
+        ) as mount:
+            await _run_task_body(
+                mount=mount,
+                db=db,
+                destination=destination,
+                credential=credential,
+                database=database,
+                instance_id=instance_id,
+                experiment_id=experiment_id,
+                out_dir=out_dir,
+                result_path=result_path,
+                inputs_root=inputs_root,
+                model=model,
+                max_turns=max_turns,
+                image=image,
+                source_database=source_database,
+                network_access=network_access,
+                network_allow=network_allow,
+            )
     finally:
         logger.removeHandler(db_handler)
         db_handler.close()
@@ -611,24 +623,26 @@ async def _run_task_body(
     source_database: str | None = None,
     network_access: str = "restricted",
     network_allow: tuple[str, ...] = (),
+    mount: duckdb_runtime.Mount | None = None,
 ) -> None:
     task_input_dir = inputs_root / db
 
-    # Copy seed files into the mount dir, then point the task at its own
-    # schema inside the shared experiment database.
-    if source_database:
-        copy_transform_inputs(task_input_dir, out_dir, destination)
-    else:
-        copy_initial_files(task_input_dir, out_dir)
-    (out_dir / "elt").mkdir(exist_ok=True)
-    set_task_namespace(out_dir / "config.yaml", destination, db, database)
+    if mount is None:
+        # Copy seed files into the mount dir, then point the task at its own
+        # schema inside the shared experiment database.
+        if source_database:
+            copy_transform_inputs(task_input_dir, out_dir, destination)
+        else:
+            copy_initial_files(task_input_dir, out_dir)
+        (out_dir / "elt").mkdir(exist_ok=True)
+        set_task_namespace(out_dir / "config.yaml", destination, db, database)
 
-    # Reset the task namespace using the rewritten config. Credentials are not
-    # copied into the mount, so resolve them from the task inputs. A failed
-    # reset means stale warehouse state: abort this attempt.
-    if credential is None:
-        generated = task_input_dir / f"{destination}_credential.json"
-        credential = str(generated) if generated.is_file() else None
+        # Reset the task namespace using the rewritten config. Credentials are not
+        # copied into the mount, so resolve them from the task inputs. A failed
+        # reset means stale warehouse state: abort this attempt.
+        if credential is None:
+            generated = task_input_dir / f"{destination}_credential.json"
+            credential = str(generated) if generated.is_file() else None
     network_guard = None
     if network_access == "restricted":
         check_offline_dependencies(image, transform_only=bool(source_database))
@@ -640,21 +654,22 @@ async def _run_task_body(
         network_guard = ContainerNetworkGuard(
             policy, NETWORK_NAME, out_dir / "network_policy.json",
         )
-    namespace = prepare_destination(destination, out_dir, credential, source_database)
-    logger.info("Prepared %s destination namespace %s%s", destination, namespace,
-                f" (cloned from {source_database})" if source_database else "")
+    if mount is None:
+        namespace = prepare_destination(destination, out_dir, credential, source_database)
+        logger.info("Prepared %s destination namespace %s%s", destination, namespace,
+                    f" (cloned from {source_database})" if source_database else "")
 
     key_env, api_key = resolve_api_key(model)
 
     # Spin up the container running the openhands-agent-server, on a free
     # host port so several runner processes can work in parallel.
-    container_name = f"{experiment_id}-{db}"
+    container_name = mount.container_name if mount else f"{experiment_id}-{db}"
     session_key = secrets.token_urlsafe(24)
     port = free_local_port()
     try:
         ensure_container(
             container_name, out_dir, port, session_key, env_extra={key_env: api_key},
-            image=image, network_guard=network_guard,
+            image=image, network_guard=network_guard, mount=mount,
         )
 
         template = TRANSFORM_SYSTEM_PROMPT_TEMPLATE if source_database else SYSTEM_PROMPT_TEMPLATE
@@ -817,30 +832,43 @@ async def main_async(args: argparse.Namespace) -> None:
     output_root = Path(args.output_dir)
     inputs_root = resolve_inputs_path(args.destination, args.test_path)
     elt_bench_root = resolve_benchmark_path(args.destination, args.elt_bench)
+    warehouse = duckdb_runtime.plan_for(args, "openhands", experiment_id, inputs_root, elt_bench_root)
+    if warehouse:
+        if args.dry_run:
+            return
+        experiment_id = warehouse.run
+        logger.info("Retaining DuckDB run %s in %s", warehouse.run, warehouse.root)
 
     if not inputs_root.is_dir():
         raise SystemExit(f"inputs dir not found: {inputs_root}")
     if not elt_bench_root.is_dir():
         raise SystemExit(f"elt-bench dir not found: {elt_bench_root}")
 
-    databases = sorted(p.name for p in elt_bench_root.iterdir() if p.is_dir())
-    if args.only:
-        wanted = set(args.only.split(","))
-        databases = [d for d in databases if d in wanted]
-    if args.limit and args.limit > 0:
-        databases = databases[: args.limit]
-    if args.shard:
-        # Disjoint slices for running several runner processes in parallel.
-        k, n = args.shard
-        databases = databases[k::n]
+    if warehouse:
+        databases = warehouse.tasks
+    else:
+        databases = sorted(p.name for p in elt_bench_root.iterdir() if p.is_dir())
+        if args.only:
+            wanted = set(args.only.split(","))
+            databases = [d for d in databases if d in wanted]
+        if args.limit and args.limit > 0:
+            databases = databases[: args.limit]
+        if args.shard:
+            # Disjoint slices for running several runner processes in parallel.
+            k, n = args.shard
+            databases = databases[k::n]
     resolve_api_key(args.model)  # fail fast before touching any task
+    if warehouse:
+        warehouse.declare()
 
     logger.info("Experiment %s — %d tasks", experiment_id, len(databases))
-    logger.info("Destination namespace: database %s, one schema per task", database)
+    if not warehouse:
+        logger.info("Destination namespace: database %s, one schema per task", database)
 
     for db in databases:
         try:
             await run_task(
+                warehouse=warehouse,
                 db=db,
                 destination=args.destination,
                 credential=args.credential,
@@ -858,6 +886,8 @@ async def main_async(args: argparse.Namespace) -> None:
             )
         except Exception:
             logger.exception("Task %s failed", db)
+            if warehouse:
+                raise
 
 
 def _parse_shard(value: str) -> tuple[int, int]:
@@ -872,6 +902,7 @@ def _parse_shard(value: str) -> tuple[int, int]:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run OpenHands Agent on ELT-Bench.")
+    duckdb_runtime.add_warehouse_args(p)
     p.add_argument("--destination", choices=destination_choices(), default="snowflake")
     p.add_argument(
         "--credential",
@@ -913,7 +944,7 @@ def parse_args() -> argparse.Namespace:
                         "0/3, 1/3, 2/3 in three parallel processes.")
     add_network_arguments(p)
     args = p.parse_args()
-    if args.image is None:
+    if args.image is None and args.destination != "duckdb":
         args.image = IMAGE_NAME + (":restricted" if args.network_access == "restricted" else "")
     return args
 

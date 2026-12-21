@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "agents"))
+from common import duckdb_runtime  # noqa: E402
 from common.network_guard import add_network_arguments  # noqa: E402
 
 
@@ -48,8 +49,9 @@ def load_runner_functions(runner):
         "argparse": argparse,
         "AGENT_DIR": source_path.parent,
         "logger": logging.getLogger("network-runner-test"),
-        "destination_choices": lambda: ("snowflake", "databricks", "redshift"),
+        "destination_choices": lambda: ("snowflake", "databricks", "redshift", "duckdb"),
         "add_network_arguments": add_network_arguments,
+        "duckdb_runtime": duckdb_runtime,
     }
     code = compile(ast.fix_missing_locations(ast.Module(body=selected, type_ignores=[])), str(source_path), "exec")
     exec(code, namespace)
@@ -69,6 +71,14 @@ class RunnerArgumentsTests(unittest.TestCase):
                 self.assertEqual(args.network_access, "restricted")
                 self.assertEqual(args.image, base_image + ":restricted")
                 self.assertEqual(args.network_allow, [])
+
+    def test_duckdb_keeps_the_guard_and_defers_image_choice_to_the_warehouse(self):
+        for runner in RUNNERS:
+            with self.subTest(runner=runner):
+                args, _ = self.parse(runner, ["--destination", "duckdb"])
+                self.assertEqual(args.network_access, "restricted")
+                self.assertIsNone(args.image)
+                self.assertFalse(args.dry_run)
 
     def test_explicit_unrestricted_selects_original_image(self):
         for runner in RUNNERS:
@@ -161,6 +171,27 @@ class ContainerStartupTests(unittest.TestCase):
             self.invoke(namespace, "claude_agent", guard)
         self.assertEqual(events[-1], ("guard_install", "test-task"))
         self.assertFalse(any(any("docker_claude" in arg for arg in command) for command, _ in commands))
+
+    def test_duckdb_only_adds_the_attempt_mount_and_keeps_the_guard(self):
+        attempt = "a" * 32
+        handle = duckdb_runtime.Attempt(
+            Path("/private/pins") / attempt, Path("/sync") / ("elt-duckdb-" + attempt)
+        )
+        mount = duckdb_runtime.Mount(handle, "local:prepared")
+        task = Path("/tmp/test-input").resolve()
+        for runner in RUNNERS:
+            with self.subTest(runner=runner):
+                namespace, guard, _, commands = self.harness(runner)
+                self.invoke(namespace, runner, guard, mount=mount)
+                guard.install.assert_called_once_with("test-task")
+                cmd = next(c for c, _ in commands if c[:2] == ["docker", "run"])
+                self.assertIn("--cap-drop=ALL", cmd)
+                self.assertIn("elt.duckdb.attempt=" + attempt, cmd)
+                self.assertNotIn("/private/pins", repr(cmd))
+                self.assertCountEqual(
+                    [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-v"],
+                    [f"{task}:/workspace:ro", f"{task}/elt:/workspace/elt", f"{handle.work}:/duckdb"],
+                )
 
     def test_guard_start_failure_prevents_container_creation(self):
         for runner in RUNNERS:

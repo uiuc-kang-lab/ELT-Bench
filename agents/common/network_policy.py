@@ -397,7 +397,7 @@ def build_network_policy(
     They never grant arbitrary direct TCP. The caller must enforce the result
     before starting any agent-generated command and stop on any exception.
     """
-    if destination not in ("snowflake", "databricks", "redshift"):
+    if destination not in ("snowflake", "databricks", "redshift", "duckdb"):
         raise NetworkPolicyError("Unsupported network-policy destination.")
     path = Path(config_path)
     extras = [parse_extra_endpoint(value) for value in extra_endpoints]
@@ -420,8 +420,10 @@ def build_network_policy(
         notes.append("Snowflake SQL deployment, stage and certificate endpoints were obtained from the trusted account's SYSTEM$ALLOWLIST(); other service types are excluded.")
     elif destination == "databricks":
         http.add(_url_endpoint(connection.get("hostname") or connection.get("server_hostname"), default_scheme="https"))
-    else:
+    elif destination == "redshift":
         direct.add(_endpoint(connection.get("host"), connection.get("port", 5439)))
+    else:
+        notes.append("DuckDB is an embedded warehouse. It adds no network endpoints.")
     if transform_only:
         notes.append("Transformation-only mode excludes all Airbyte and source-system endpoints.")
     else:

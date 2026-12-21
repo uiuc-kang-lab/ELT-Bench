@@ -59,6 +59,7 @@ if str(AGENTS_DIR) not in sys.path:
     sys.path.insert(0, str(AGENTS_DIR))
 
 from responses_bridge import ResponsesBridge  # noqa: E402
+from common import duckdb_runtime  # noqa: E402
 from common import (  # noqa: E402
     adapt_prompt,
     default_database,
@@ -450,7 +451,8 @@ def set_task_namespace(config_path: Path, destination: str, db: str, database: s
         yaml.safe_dump(config, f, sort_keys=False)
 
 
-def start_task_container(name: str, mnt_dir: Path, image: str) -> None:
+def start_task_container(name: str, mnt_dir: Path, image: str,
+                         mount: duckdb_runtime.Mount | None = None) -> None:
     """Fresh task container serving the MCP workspace tools on port 8000.
 
     `/workspace` is read-only except `/workspace/elt`, which enforces the
@@ -462,6 +464,7 @@ def start_task_container(name: str, mnt_dir: Path, image: str) -> None:
     uid, gid = os.getuid(), os.getgid()
     _run([
         "docker", "run", "-d", "--name", name, "--network", NETWORK_NAME,
+        *(mount.docker_args if mount else []),
         "--user", f"{uid}:{gid}", "-e", f"HOME={CONTAINER_HOME}", "-e", "USER=agent",
         "-v", f"{mnt}:{CONTAINER_WORKDIR}:ro", "-v", f"{mnt}/elt:{CONTAINER_WORKDIR}/elt",
         # The runner's files for this attempt (JoyAgent config, logs) are not
@@ -752,19 +755,24 @@ def run_task(db: str, args: argparse.Namespace, experiment_id: str, inputs_root:
     out_dir = Path(args.output_dir) / instance_id
     agent_dir = out_dir / AGENT_SUBDIR
     result_path = agent_dir / "result.json"
+    warehouse = getattr(args, "warehouse", None)
+    duckdb_runtime.require_task(args.destination, warehouse, db, experiment_id)
 
-    if result_path.exists() and not args.overwrite:
+    if result_path.exists() and not args.overwrite and not (warehouse and warehouse.resume):
         try:
             previous = json.loads(result_path.read_text())
         except (OSError, ValueError):
             previous = {}
         if previous.get("status") in KEEP_STATUSES:
+            if warehouse:
+                warehouse.verify_previous(inputs_root / db, out_dir, result_path)
             logger.info("Skipping %s (result exists, status=%s)", instance_id, previous.get("status"))
             return
         logger.info("Rerunning %s (previous status=%s)", instance_id, previous.get("status"))
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if not warehouse:
+        if out_dir.exists():
+            shutil.rmtree(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
 
     db_log_path = LOG_DIR / f"{experiment_id}-{db}-{datetime.datetime.now():%Y%m%d@%H%M%S}.log"
     db_handler = logging.FileHandler(db_log_path, encoding="utf-8")
@@ -773,7 +781,10 @@ def run_task(db: str, args: argparse.Namespace, experiment_id: str, inputs_root:
     logger.addHandler(db_handler)
     logger.info("=== Running %s (log: %s) ===", instance_id, db_log_path)
     try:
-        _run_task_body(db, args, instance_id, experiment_id, out_dir, agent_dir, inputs_root, proxy, gateway)
+        with duckdb_runtime.workspace(
+            warehouse, inputs_root / db, out_dir, args.overwrite, result_path, KEEP_STATUSES,
+        ) as mount:
+            _run_task_body(db, args, instance_id, experiment_id, out_dir, agent_dir, inputs_root, proxy, gateway, mount=mount)
     finally:
         logger.removeHandler(db_handler)
         db_handler.close()
@@ -781,19 +792,21 @@ def run_task(db: str, args: argparse.Namespace, experiment_id: str, inputs_root:
 
 def _run_task_body(db: str, args: argparse.Namespace, instance_id: str, experiment_id: str,
                    out_dir: Path, agent_dir: Path, inputs_root: Path, proxy: LLMProxy,
-                   gateway: str) -> None:
+                   gateway: str,
+                   mount: duckdb_runtime.Mount | None = None) -> None:
     destination = args.destination
     task_input_dir = inputs_root / db
-    copy_initial_files(task_input_dir, out_dir)
-    (out_dir / "elt").mkdir(exist_ok=True)
-    set_task_namespace(out_dir / "config.yaml", destination, db, args.database)
+    if mount is None:
+        copy_initial_files(task_input_dir, out_dir)
+        (out_dir / "elt").mkdir(exist_ok=True)
+        set_task_namespace(out_dir / "config.yaml", destination, db, args.database)
 
-    credential = args.credential
-    if credential is None:
-        generated = task_input_dir / f"{destination}_credential.json"
-        credential = str(generated) if generated.is_file() else None
-    namespace = prepare_destination(destination, out_dir, credential)
-    logger.info("Prepared %s destination namespace %s", destination, namespace)
+        credential = args.credential
+        if credential is None:
+            generated = task_input_dir / f"{destination}_credential.json"
+            credential = str(generated) if generated.is_file() else None
+        namespace = prepare_destination(destination, out_dir, credential)
+        logger.info("Prepared %s destination namespace %s", destination, namespace)
 
     # JoyAgent's config and logs go to joyagent/, which the task container
     # does not see (an empty tmpfs covers it).
@@ -801,7 +814,7 @@ def _run_task_body(db: str, args: argparse.Namespace, instance_id: str, experime
     config_dir = agent_dir / "config"
     config_dir.mkdir(exist_ok=True)
 
-    task_container = f"{experiment_id}-{db}"
+    task_container = mount.container_name if mount else f"{experiment_id}-{db}"
     genie_container = f"{task_container}-genie"
     mcp_url = f"http://{task_container}:{MCP_PORT}/sse"
     proxy_url = f"http://{gateway}:{proxy.port}"
@@ -824,7 +837,7 @@ def _run_task_body(db: str, args: argparse.Namespace, instance_id: str, experime
     ended_by, error, backend_log = "exception", None, ""
     started = time.time()
     try:
-        start_task_container(task_container, out_dir, args.task_image)
+        start_task_container(task_container, out_dir, args.task_image, mount=mount)
         port = free_local_port()
         start_genie_container(genie_container, args.genie_image, config_dir, port, genie_env)
         proxy.allowed_ips = {container_ip(genie_container)}
@@ -910,9 +923,6 @@ def _run_task_body(db: str, args: argparse.Namespace, instance_id: str, experime
 
 def main() -> None:
     args = parse_args()
-    api_key = os.environ.get(args.api_key_env)
-    if not api_key:
-        raise SystemExit(f"No API key: export {args.api_key_env}.")
     base_id = args.model.split("/")[-1]
     if args.variant == "dataagent":
         base_id = f"dataagent-{base_id}"
@@ -924,21 +934,36 @@ def main() -> None:
     # is given, so runs of different agents never drop each other's schemas.
     if args.database is None:
         args.database = default_database(args.destination, experiment_id)
-    logger.info("Destination namespace: database %s, one schema per task", args.database)
+    if args.destination != "duckdb":
+        logger.info("Destination namespace: database %s, one schema per task", args.database)
     inputs_root = resolve_inputs_path(args.destination, args.test_path)
     elt_bench_root = resolve_benchmark_path(args.destination, args.elt_bench)
+    warehouse = duckdb_runtime.plan_for(args, "joyagent", experiment_id, inputs_root, elt_bench_root)
+    if warehouse:
+        if args.dry_run:
+            return
+        experiment_id = warehouse.run
+        logger.info("Retaining DuckDB run %s in %s", warehouse.run, warehouse.root)
+    args.warehouse = warehouse
+    api_key = os.environ.get(args.api_key_env)
+    if not api_key:
+        raise SystemExit(f"No API key: export {args.api_key_env}.")
     if not inputs_root.is_dir():
         raise SystemExit(f"inputs dir not found: {inputs_root}")
 
-    databases = sorted(p.name for p in elt_bench_root.iterdir() if p.is_dir())
-    if args.only:
-        wanted = set(args.only.split(","))
-        databases = [d for d in databases if d in wanted]
-    if args.limit and args.limit > 0:
-        databases = databases[: args.limit]
-    if args.shard:
-        k, n = args.shard
-        databases = databases[k::n]
+    if warehouse:
+        warehouse.declare()
+        databases = warehouse.tasks
+    else:
+        databases = sorted(p.name for p in elt_bench_root.iterdir() if p.is_dir())
+        if args.only:
+            wanted = set(args.only.split(","))
+            databases = [d for d in databases if d in wanted]
+        if args.limit and args.limit > 0:
+            databases = databases[: args.limit]
+        if args.shard:
+            k, n = args.shard
+            databases = databases[k::n]
 
     gateway = network_gateway(NETWORK_NAME)
     proxy = LLMProxy(
@@ -956,6 +981,8 @@ def main() -> None:
                 run_task(db, args, experiment_id, inputs_root, proxy, gateway)
             except Exception:
                 logger.exception("Task %s failed", db)
+                if warehouse:
+                    raise
     finally:
         proxy.close()
 
@@ -972,6 +999,7 @@ def _parse_shard(value: str) -> tuple[int, int]:
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Run JoyAgent-JDGenie on ELT-Bench.")
+    duckdb_runtime.add_warehouse_args(p)
     p.add_argument("--destination", choices=destination_choices(), default="snowflake")
     p.add_argument("--credential", help="Optional host-side destination credential JSON override.")
     p.add_argument("--database", help="Database/catalog holding one schema per task (default: "
@@ -1014,12 +1042,15 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--only", default="", help="Comma-separated DBs to run (default: all).")
     p.add_argument("--limit", type=int, default=100, help="Run only the first N DBs; 0 for no limit.")
     p.add_argument("--overwrite", action="store_true", help="Rerun tasks even if result.json exists.")
-    p.add_argument("--task-image", default=TASK_IMAGE)
+    p.add_argument("--task-image")
     p.add_argument("--genie-image", default=None,
                    help=f"Default: {GENIE_IMAGE}, or {GENIE_DATAAGENT_IMAGE} with --variant dataagent.")
     p.add_argument("--shard", type=_parse_shard, default=None, metavar="K/N",
                    help="Run only every N-th task starting at K (0-based).")
-    return p.parse_args()
+    args = p.parse_args()
+    if args.destination != "duckdb":
+        args.task_image = args.task_image or TASK_IMAGE
+    return args
 
 
 if __name__ == "__main__":
