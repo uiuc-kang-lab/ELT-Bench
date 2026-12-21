@@ -283,6 +283,33 @@ class Destination(unittest.TestCase):
             json.loads(args.output.read_bytes()), {"definition_id": register.identifier(definition)}
         )
 
+    def test_bounded_registration_uses_the_source_endpoint_and_separate_setting(self):
+        settings = self.root / "app.json"
+        settings.write_text(
+            json.dumps({"workspace_id": "e" * 32, "username": "test", "password": "fixture"})
+        )
+        args = argparse.Namespace(
+            server="http://localhost:8000",
+            airbyte_credential=settings,
+            kind="postgres",
+            image=None,
+            output=self.root / "source.json",
+            apply=True,
+        )
+        opener = Mock()
+        opener.open.return_value = io.BytesIO(json.dumps({"sourceDefinitionId": "c" * 32}).encode())
+        with redirect_stdout(io.StringIO()):
+            register.register(args, opener)
+        request = opener.open.call_args.args[0]
+        self.assertTrue(request.full_url.endswith("/api/v1/source_definitions/create_custom"))
+        source = json.loads(request.data)["sourceDefinition"]
+        self.assertEqual(source["dockerRepository"], "local/elt-bench-postgres")
+        self.assertEqual(source["dockerImageTag"], "3.8.5-bounded")
+        self.assertEqual(
+            json.loads(args.output.read_bytes()),
+            {"postgres_definition_id": register.identifier("c" * 32)},
+        )
+
     def test_registration_scopes_application_credentials_to_token_request(self):
         settings = self.root / "app.json"
         credentials = {"workspace_id": "d" * 32, "client_id": "id", "client_secret": "sensitive"}

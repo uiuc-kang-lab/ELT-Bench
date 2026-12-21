@@ -46,6 +46,19 @@ python setup/duckdb/register.py --server "$AIRBYTE_ORIGIN" \
 
 The registration helper never overwrites an existing settings file. The job image must match `--image`, which defaults to `local/elt-bench-duckdb:0.1`.
 
+### Keep PostgreSQL reads within the worker memory budget
+
+For large tables the default connector can request millions of rows in one JDBC fetch. The optional [PostgreSQL image](../setup/duckdb/Postgres.Dockerfile) caps that setting at 65,536 rows. The benchmark still reads every row. Keep the same source image for the independent content capture and all compared attempts.
+
+```sh
+docker build -t local/elt-bench-postgres:3.8.5-bounded \
+  -f setup/duckdb/Postgres.Dockerfile setup/duckdb
+python setup/duckdb/register.py --kind postgres --server "$AIRBYTE_ORIGIN" \
+  --airbyte-credential "$WORK/operator.json" --output "$WORK/postgres.json"
+```
+
+Make the tag available to the job runtime. After confirming the workspace, register once using `--apply`. Copy only the returned `postgres_definition_id` into `$WORK/solver.json`. Assignments without PostgreSQL are unchanged. Omitting this field preserves the published connector ID.
+
 ### Verify that a real worker can create the file
 
 ```sh

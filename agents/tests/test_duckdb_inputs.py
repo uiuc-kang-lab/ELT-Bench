@@ -94,6 +94,22 @@ class DuckDBInputs(unittest.TestCase):
         )
         self.assertFalse(list(self.dest.rglob("*.json")))
 
+    def test_optional_bounded_postgres_definition_is_scoped_to_assigned_sources(self):
+        release = ROOT / "elt-bench/snowflake"
+        override = {**self.settings, "postgres_definition_id": str(uuid4())}
+        for task in ("trains", "sales"):
+            plan = inputs.assignment(release / task, self.identity, self.settings)
+            adjusted = inputs.assignment(release / task, self.identity, override)
+            if task == "sales":
+                plan["Airbyte"]["config"]["postgres_definition_id"] = override[
+                    "postgres_definition_id"
+                ]
+            self.assertEqual(adjusted, plan)
+        with self.assertRaises(ValueError):
+            inputs.assignment(
+                release / "sales", self.identity, {**override, "postgres_definition_id": "invalid"}
+            )
+
     def test_assignment(self):
         self.assertEqual(self.generate(), (1, self.dest))
         self.check()

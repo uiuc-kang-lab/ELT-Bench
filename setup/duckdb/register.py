@@ -1,4 +1,4 @@
-"""Register the custom destination once in a dedicated Airbyte workspace."""
+"""Register DuckDB or the optional bounded PostgreSQL source in a dedicated workspace."""
 
 import argparse
 import json
@@ -66,23 +66,29 @@ def register(args, opener):
         or server.path.strip("/")
     ):
         raise ValueError("Specify the Airbyte origin, for example http://localhost:8000")
-    url = args.server.rstrip("/") + "/api/v1/destination_definitions/create_custom"
+    postgres = getattr(args, "kind", "duckdb") == "postgres"
+    role = "source" if postgres else "destination"
+    image = args.image or (
+        "local/elt-bench-postgres:3.8.5-bounded" if postgres else "local/elt-bench-duckdb:0.1"
+    )
+    url = args.server.rstrip("/") + f"/api/v1/{role}_definitions/create_custom"
     credentials = json.loads(args.airbyte_credential.read_bytes())
     workspace = identifier(credentials["workspace_id"])
-    repo, separator, tag = args.image.rpartition(":")
+    repo, separator, tag = image.rpartition(":")
     if not repo or not separator or not tag or "/" in tag:
         raise ValueError("Use a connector image with an explicit tag")
     payload = {
         "workspaceId": workspace,
-        "destinationDefinition": {
-            "name": "ELT-Bench DuckDB",
+        role + "Definition": {
+            "name": "ELT-Bench PostgreSQL" if postgres else "ELT-Bench DuckDB",
             "dockerRepository": repo,
             "dockerImageTag": tag,
-            "documentationUrl": "https://docs.airbyte.com/integrations/destinations/duckdb",
+            "documentationUrl": "https://docs.airbyte.com/integrations/"
+            + ("sources/postgres" if postgres else "destinations/duckdb"),
         },
     }
     if not args.apply:
-        print(f"Would register {args.image} in {workspace} on {server.netloc}")
+        print(f"Would register {image} in {workspace} on {server.netloc}")
         return
     if args.output.exists() or args.output.is_symlink():
         raise FileExistsError("Reuse the existing definition or select an unused --output")
@@ -97,10 +103,11 @@ def register(args, opener):
     )
     args.output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with opener.open(request, timeout=120) as response:
-        definition = identifier(json.load(response)["destinationDefinitionId"])
+        definition = identifier(json.load(response)[role + "DefinitionId"])
     print(f"Registered definition {definition} in {workspace}")
     with args.output.open("x", encoding="utf-8") as f:
-        json.dump({"definition_id": definition}, f)
+        key = "postgres_definition_id" if postgres else "definition_id"
+        json.dump({key: definition}, f)
         f.write("\n")
 
 
@@ -108,8 +115,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", required=True, help="Airbyte operator origin, without /api")
     parser.add_argument("--airbyte-credential", type=Path, required=True)
-    parser.add_argument("--image", default="local/elt-bench-duckdb:0.1")
-    parser.add_argument("--output", type=Path, required=True, help="New destination settings JSON")
+    parser.add_argument("--kind", choices=["duckdb", "postgres"], default="duckdb")
+    parser.add_argument("--image", help="Explicit image and tag for the selected connector")
+    parser.add_argument("--output", type=Path, required=True, help="New connector settings JSON")
     parser.add_argument("--apply", action="store_true", help="Create the definition in Airbyte")
     register(parser.parse_args(argv), build_opener(NoRedirect()))
 

@@ -46,6 +46,8 @@ def assignment(source: Path, definition_id: str, airbyte: dict) -> dict:
         if not isinstance(value, str) or not value.strip() or value.strip().startswith("<"):
             raise ValueError(f"Set the Airbyte {key} before generating DuckDB inputs")
         settings[key] = value
+    if "postgres" in document and "postgres_definition_id" in airbyte:
+        settings["postgres_definition_id"] = _uuid(airbyte["postgres_definition_id"])
     if "custom_api" in document:
         settings["custom_api_definition_id"] = _uuid(airbyte["api_definition_id"])
     document["duckdb"] = {"config": {"definition_id": _uuid(definition_id), "schema": "main"}}
