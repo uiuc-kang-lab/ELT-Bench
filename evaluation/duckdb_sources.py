@@ -2,7 +2,7 @@
 
 Input is the benchmark data distribution, never an agent workspace or a scored
 output. Keep CSV fields as text until the reviewed model casts them. In particular
-IDs, literal NA, leading zeroes and precise decimals must survive ingestion.
+keep identifiers and decimals intact. Match the MongoDB loader’s missing fields.
 """
 
 from __future__ import annotations
@@ -30,6 +30,31 @@ READERS = {
     "sample_size=-1, convert_strings_to_integers=false)",
     ".parquet": "read_parquet(?)",
 }
+
+
+# setup/mongo.py uses pandas.read_csv with its default missing-value markers.
+# Keep this explicit and tested. No other input type uses this list.
+MONGO_NULLS = (
+    "",
+    "#N/A",
+    "#N/A N/A",
+    "#NA",
+    "-1.#IND",
+    "-1.#QNAN",
+    "-NaN",
+    "-nan",
+    "1.#IND",
+    "1.#QNAN",
+    "<NA>",
+    "N/A",
+    "NA",
+    "NULL",
+    "NaN",
+    "None",
+    "n/a",
+    "nan",
+    "null",
+)
 
 
 def identifier(name):
@@ -193,8 +218,13 @@ def stage_task(assets, root, task, counts, *, config_file=None):
                 key = name.casefold()
                 with assets.extract(spec[key], Path(tmp)) as (file, digest, provenance):
                     reader = READERS[file.suffix.lower()]
+                    params = [str(file)]
+                    if spec[key][0] == "mongodb":
+                        reader = reader.replace("nullstr=''", "nullstr=?")
+                        params.append(list(MONGO_NULLS))
+                        provenance["missing_fields"] = "mongo-pandas-v1"
                     table = identifier(key)
-                    db.execute(f"CREATE TABLE main.{table} AS SELECT * FROM {reader}", [str(file)])
+                    db.execute(f"CREATE TABLE main.{table} AS SELECT * FROM {reader}", params)
                     actual = db.execute(f"SELECT count(*) FROM main.{table}").fetchone()[0]
                     if actual != expected:
                         raise ValueError(f"{task}.{name}: expected {expected}, loaded {actual}")

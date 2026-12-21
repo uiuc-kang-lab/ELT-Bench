@@ -13,7 +13,7 @@ python evaluation/duckdb_sources.py --assets "$ASSETS" \
   --output "$WORK/sources" --only "$TASK"
 ```
 
-The loader checks source assignments and row counts against the benchmark. It retains CSV fields as strings until reviewed SQL applies the intended types. Empty fields become SQL nulls. JSONL and Parquet use DuckDB readers. Inspect each `inputs.json` for field names, source hashes and the staged database digest. Row counts alone cannot prove content equality.
+The loader checks source assignments and row counts against the benchmark. It retains CSV fields as strings until reviewed SQL applies the intended types. Empty fields become SQL nulls. For MongoDB only, the stage also maps the missing-value markers in the benchmark’s [pandas import](../setup/mongo.py) to nulls. The receipt records this as `mongo-pandas-v1`. The staged representation keeps a column for an absent field and preserves nonmissing CSV text. It does not reproduce pandas numeric inference or a live MongoDB sync. JSONL and Parquet use DuckDB readers. Inspect each `inputs.json` for field names, source hashes and the staged database digest. Row counts alone cannot prove content equality.
 
 The optional `--supplement DIR` supports two operator-controlled inputs.
 

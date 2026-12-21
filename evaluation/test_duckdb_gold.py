@@ -13,7 +13,7 @@ import yaml
 from duckdb_gold import build_task
 from duckdb_project_sql import prepare
 from duckdb_reference_sql import draft, parse_root, translate
-from duckdb_sources import Assets, selected, sources, stage_task
+from duckdb_sources import MONGO_NULLS, Assets, selected, sources, stage_task
 from freeze_duckdb import contract, freeze, verify
 
 
@@ -264,6 +264,25 @@ class References(unittest.TestCase):
         receipt.write_text(json.dumps(original))
         with self.assertRaisesRegex(ValueError, "digest"):
             self.build()
+
+    def test_mongo_absent_fields_only_apply_to_mongo_inputs(self):
+        import io
+
+        import pandas as pd
+
+        self.config.write_text("mongodb: {config: {tables: [source]}}\n")
+        values = [*MONGO_NULLS, "0001", " NA ", "N/a", "NULLs", "1234567891234567.12"]
+        data = "id,value\n" + "".join(f'{i},"{v}"\n' for i, v in enumerate(values))
+        with zipfile.ZipFile(self.root / "data_db.zip", "w") as f:
+            f.writestr("data/tiny/source.csv", data)
+        self.counts["source"] = len(values)
+        meta = self.stage()
+        self.assertEqual(meta["streams"]["source"]["missing_fields"], "mongo-pandas-v1")
+        with duckdb.connect(str(self.src / "tiny/sources.duckdb"), read_only=True) as db:
+            result = db.execute("SELECT value FROM source ORDER BY id::int").fetchall()
+        expected = pd.read_csv(io.StringIO(data), low_memory=False)["value"]
+        self.assertEqual([v for (v,) in result], [None if pd.isna(v) else v for v in expected])
+        self.assertEqual(result[-1][0], values[-1])
 
     def test_staging_does_not_publish_wrong_counts(self):
         self.counts = {"source": 3}
