@@ -1,0 +1,58 @@
+# Build independent DuckDB references
+
+**Operator procedure.** Keep source databases, prior warehouse implementations, drafts, test results and reference files in a private location outside the checkout. Never pass them to a solver, include them in a task guide, mount them in a worker, or commit them. Use only independently reviewed transformations. An agent submission is ineligible even if it once received full credit.
+
+Allow about 5 minutes to read this page. The runtime depends on the selected source files.
+
+## 1. Prepare the private inputs
+
+Install `evaluation/requirements-duckdb.txt` in a separate environment. Run the commands from the repository root with `umask 077`. Set `WORK` to an empty private directory and `ASSETS` to the benchmark distribution containing `data_db.zip`, `data_api.zip` and `flat_files/<file-id>.<format>`. Choose a small task using `TASK`. Omit `--only` for the complete 100-task roster.
+
+```sh
+python evaluation/duckdb_sources.py --assets "$ASSETS" \
+  --output "$WORK/sources" --only "$TASK"
+```
+
+The loader checks source assignments and row counts against the benchmark. It retains CSV fields as strings until reviewed SQL applies the intended types. Empty fields become SQL nulls. JSONL and Parquet use DuckDB readers. Inspect each `inputs.json` for field names, source hashes and the staged database digest. Row counts alone cannot prove content equality.
+
+The optional `--supplement DIR` supports two operator-controlled inputs.
+
+* `DIR/flat_files/<file-id>.<format>` supplies a **missing** flat file named by the checked-out configuration. Verify its origin separately.
+* `DIR/postgres/<task>/<stream>.csv` supplies a PostgreSQL `COPY ... TO STDOUT WITH (FORMAT CSV, HEADER TRUE)` export of an input table loaded with the benchmark DDL. This preserves PostgreSQL conversions such as single-precision rounding. The loader checks the header and row count and records both digests. Verify that the export came from the declared input. A matching header alone offers no such guarantee.
+
+## 2. Use existing SQL as review material
+
+The queries under `evaluation/sql` read completed tables for grading. The repository ships a worked example in `example/retails`. [The release omits the full solution corpus](../REPRODUCE.md). Keep any independently obtained Snowflake, Databricks or Redshift implementations under separate directories with paths `<task>/<model>.sql`. Supply the dialects you have.
+
+```sh
+python evaluation/duckdb_reference_sql.py \
+  --reference-sql "snowflake=$SF_SQL" \
+  --reference-sql "databricks=$DBX_SQL" \
+  --reference-sql "redshift=$RS_SQL" \
+  --output "$WORK/drafts" --only "$TASK"
+```
+
+The importer parses each implementation independently without executing it. It records missing files, rejected inputs, source dependencies and hashes in `drafts/inventory.json`. It supports literal `{{ source('raw', 'stream') }}` expressions. Compile custom dbt projects in a trusted environment first. Use an original source query for each model, inlining intermediate models as CTEs if necessary. The tool accepts a single read-only query over declared inputs.
+
+## 3. Review each transformation
+
+Read the task definition and source schema. Check grain, joins, null handling, dates, decimal precision and tie-breaking. Where SQL is missing, write a new implementation from those specifications. Record the reasoning behind disagreements between dialects. Keep reviewed queries under `$WORK/reviewed/<task>/<model>.sql`. Use DuckDB syntax over `main` source tables. Keep these files separate from the generated drafts.
+
+```sh
+python evaluation/duckdb_gold.py --sources "$WORK/sources" \
+  --sql-root "$WORK/reviewed" --output "$WORK/trusted" --only "$TASK"
+```
+
+This command checks the staged inputs, disables external access, creates the required output tables, and retains source rows as JSON. It writes a separate database and build receipt per task. It has no answer-file argument. Treat SQL and databases as trusted operator inputs. Parser checks and database settings do not provide process isolation for hostile code.
+
+## 4. Verify and pin
+
+Export into a **new** private directory with a unique version and the reviewed SQL revision. Keep partial runs clearly labeled as previews. The release roster comprises 100 tasks, 835 source streams and 202 outputs.
+
+```sh
+python evaluation/freeze_duckdb.py --trusted-dir "$WORK/trusted" \
+  --output "$WORK/preview" --version "$VERSION" \
+  --source-revision "$SQL_REVISION" --only "$TASK"
+```
+
+Compare outputs with the pinned warehouse releases and independently verify input content. Review every difference, including those between the published warehouses. Check deliberate errors as well as correct originals. A preview digest identifies a set of files. Approval requires the review evidence. Pin the approved manifest **before** any scored run. Keep earlier releases and their review records intact.
