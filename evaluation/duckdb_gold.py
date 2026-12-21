@@ -147,8 +147,10 @@ def build_task(sources, sql_root, output, task, counts, *, evaluation=HERE):
             for stream in expected:
                 table = "main." + identifier(stream)
                 dest = "main." + identifier("_airbyte_raw_" + stream)
+                # An alias in to_json(alias) binds to a column of that name first.
                 db.execute(
-                    f"CREATE TABLE {dest} AS SELECT to_json(s) AS _airbyte_data FROM {table} AS s"
+                    f"CREATE TABLE {dest} AS SELECT to_json(struct_pack(*COLUMNS(*))) "
+                    f"AS _airbyte_data FROM {table}"
                 )
                 db.execute(f"DROP TABLE {table}")
             db.execute("CHECKPOINT")

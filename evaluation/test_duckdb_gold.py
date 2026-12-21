@@ -244,6 +244,21 @@ class References(unittest.TestCase):
                 db.sql("select count(*) from main._airbyte_raw_source").fetchone(), (2,)
             )
 
+    def test_raw_export_keeps_every_field_when_a_column_matches_an_alias(self):
+        with zipfile.ZipFile(self.root / "data_api.zip", "w") as f:
+            f.writestr("data/tiny/source.csv", "identifier,cost,S,raw field\n1,2.3,A,\n4,5,B,6\n")
+        self.stage()
+        self.build()
+        with duckdb.connect(str(self.out / "tiny.duckdb"), read_only=True) as db:
+            rows = db.execute("SELECT _airbyte_data FROM main._airbyte_raw_source").fetchall()
+        self.assertCountEqual(
+            [json.loads(row) for (row,) in rows],
+            [
+                {"identifier": "1", "cost": "2.3", "S": "A", "raw field": None},
+                {"identifier": "4", "cost": "5", "S": "B", "raw field": "6"},
+            ],
+        )
+
     def test_wrong_inputs_or_missing_model_cannot_publish(self):
         self.stage()
         old = self.table.read_text()

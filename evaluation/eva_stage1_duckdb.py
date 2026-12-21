@@ -153,7 +153,10 @@ def _from_columns(db, table, columns, mongo=False):
         k.startswith(("_airbyte_", "_ab_")) or (mongo and k == "_id") for k in keys
     ):
         return _fingerprint(
-            _values(db.execute(f"select to_json(s)::varchar from {relation} as s")), mongo
+            _values(
+                db.execute(f"select to_json(struct_pack(*COLUMNS(*)))::varchar from {relation}")
+            ),
+            mongo,
         )
     selection = ", ".join(identifier(names[name]) for name in keys)
     cur = db.execute(f"select to_json([{selection}])::varchar from {relation}")

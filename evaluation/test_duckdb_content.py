@@ -104,6 +104,14 @@ class Content(unittest.TestCase):
                 fingerprint_table(db, "test", False),
             )
 
+    def test_typed_columns_never_replace_whole_records(self):
+        with duckdb.connect() as db:
+            db.execute('CREATE TABLE test AS SELECT 1 AS "S", 2 AS "other field"')
+            self.assertEqual(
+                _from_columns(db, "test", ["S", "other field"]),
+                _fingerprint(['{"s":1,"other field":2}']),
+            )
+
     def test_pinned_reuse_never_rescans_unchanged_or_skips_changed_content(self):
         import json
         import tempfile
