@@ -4,7 +4,7 @@ Separates all warehouse-specific content (connections, information_schema
 queries, identifier-case conventions, table fetches) from the evaluation
 logic in eva_stage1.py / eva_stage2_new.py.
 
-Supported backends: snowflake, databricks, redshift.
+Supported backends: snowflake, databricks, redshift, duckdb.
 
     from db_connectors import get_connector
     conn = get_connector("databricks", read_json("databricks_credential.json"))
@@ -88,6 +88,11 @@ class BaseConnector:
 
     def query_evaluation_sql(self, sql: str, database: str) -> pd.DataFrame:
         return self.query(self.prepare_evaluation_sql(sql, database))
+
+    def export_mart(self, database, schema, table, sql, output):
+        frame = (self.query_evaluation_sql(sql, database) if sql is not None
+                 else self.fetch_table(database, schema, table))
+        frame.to_csv(output, index=False)
 
     @staticmethod
     def _rewrite_relations(sql: str, qualify) -> str:
@@ -248,8 +253,15 @@ _CONNECTORS = {
 
 
 def get_connector(db_type: str, config: dict) -> BaseConnector:
+    if db_type.lower() == "duckdb":
+        if __package__:
+            from .duckdb_connector import DuckDBConnector
+        else:
+            from duckdb_connector import DuckDBConnector
+        return DuckDBConnector(config)
     try:
         cls = _CONNECTORS[db_type.lower()]
     except KeyError:
-        raise ValueError(f"unknown db_type {db_type!r}; expected one of {sorted(_CONNECTORS)}")
+        choices = sorted([*_CONNECTORS, 'duckdb'])
+        raise ValueError(f"unknown db_type {db_type!r}; expected one of {choices}") from None
     return cls(config)
