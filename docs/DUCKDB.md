@@ -160,3 +160,18 @@ python -m unittest discover -s elt-docker/rest_api
 ```
 
 The network tests use Linux. The REST tests use the server's Flask and pandas dependencies. Run the offline smoke test after changes to the connector, image, mount or dbt profile. The [paired benchmark](../setup/duckdb/benchmark.py) accepts `--csv`, `--rows`, `--runs` and `--checkpoint-every`. It checks payload agreement and checkpoint order on fresh files with networking disabled.
+
+### Compare writer speed and resource use
+
+Use the same machine and keep other workloads stable. Pick a private CSV with a header and at least one data row. If the CSV is shorter than the requested row count, the benchmark cycles through it. Omit `--csv` to use generated data. The two destination images must already exist locally for the same platform.
+
+```sh
+python setup/duckdb/benchmark.py --csv "$CSV" --rows 100000 --runs 3 \
+  --checkpoint-every 10000 > "$WORK/writer.json"
+python setup/duckdb/check_benchmark.py "$WORK/writer.json" \
+  --min-speedup 1 --min-savings-pct 0
+```
+
+The [report checker](../setup/duckdb/check_benchmark.py) recomputes the medians from the trials. It reports baseline wall time divided by candidate wall time. Savings compare CPU time, peak resident memory and closed database bytes separately. Negative savings indicate an increase. Network traffic and agent performance are outside the measurement.
+
+The example requires the candidate to match or beat the paired baseline on all four measures. Omit both limits for a report only. To compare against a previous candidate, add `--against "$WORK/previous-writer.json"`. The input hashes, source, row count, checkpoint interval, platform and container limits must match. Host contention can still affect timing. Choose limits before collecting results and retain every trial. Exit 0 indicates the requested limits passed, exit 1 identifies missed limits and exit 2 indicates an invalid comparison.
