@@ -23,7 +23,8 @@ whole units, or a 16-digit id whose last digit changed. The default rule
   * fractional column: within the 1% relative tolerance AND within one unit
     of the last decimal place the two columns share (at least one decimal),
     so an output rounded to fewer decimals passes, nothing else does.
-Text columns and the numeric/text decision are unchanged. `--rule rtol`
+Declared sort keys in compare_frames require exact values. Text measures keep
+the upstream comparison. Only empty fields represent missing data. `--rule rtol`
 restores the previous comparison (1% relative tolerance on every numeric
 column).
 
@@ -34,20 +35,22 @@ Usage
         [--credential ./databricks_credential.json]
 """
 
+import csv
 import json
-from pathlib import Path
 import re
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
 # db_connectors is imported lazily inside evaluate_stage2 so the
 # comparator (check_corretness) can be reused without any warehouse
 # driver installed.
 
 
 def read_json(file_path):
-    with open(file_path, 'r') as file:
+    with open(file_path, "r") as file:
         data = json.load(file)
     return data
 
@@ -109,8 +112,7 @@ def sort_by_keys(df: pd.DataFrame, keys: list) -> pd.DataFrame:
         return df.reset_index(drop=True)
 
     aux = pd.DataFrame({c: _sort_series_key(df[c]) for c in ordered_cols})
-    order = aux.sort_values(by=ordered_cols, kind="mergesort",
-                            na_position="last").index
+    order = aux.sort_values(by=ordered_cols, kind="mergesort", na_position="last").index
     return df.loc[order].reset_index(drop=True)
 
 
@@ -126,8 +128,7 @@ def _to_numeric_if_possible(s: pd.Series) -> pd.Series:
     return s
 
 
-def _vectors_match(v1: pd.Series, v2: pd.Series, rtol: float = 1e-2,
-                   atol: float = 1e-9) -> bool:
+def _vectors_match(v1: pd.Series, v2: pd.Series, rtol: float = 1e-2, atol: float = 1e-9) -> bool:
     if len(v1) != len(v2):
         return False
 
@@ -187,9 +188,14 @@ def _column_decimals(s: pd.Series) -> int:
     return m
 
 
-def _vectors_match_typed(gold: pd.Series, out: pd.Series, rtol: float = 1e-2,
-                         atol: float = 1e-9, noise: float = 1e-9,
-                         min_decimals: int = 1) -> bool:
+def _vectors_match_typed(
+    gold: pd.Series,
+    out: pd.Series,
+    rtol: float = 1e-2,
+    atol: float = 1e-9,
+    noise: float = 1e-9,
+    min_decimals: int = 1,
+) -> bool:
     if len(gold) != len(out):
         return False
     gold = gold.reset_index(drop=True)
@@ -213,7 +219,7 @@ def _vectors_match_typed(gold: pd.Series, out: pd.Series, rtol: float = 1e-2,
         ok = (diff <= atol + noise * np.abs(b)) & (diff < 0.5)
         gs = gold[keep].astype(str).str.strip().to_numpy()
         os_ = out[keep].astype(str).str.strip().to_numpy()
-        for i in np.where((np.abs(a) >= 2 ** 53) | (np.abs(b) >= 2 ** 53))[0]:
+        for i in np.where((np.abs(a) >= 2**53) | (np.abs(b) >= 2**53))[0]:
             if _INT_LITERAL.fullmatch(gs[i]) and _INT_LITERAL.fullmatch(os_[i]):
                 ok[i] = Decimal(gs[i]) == Decimal(os_[i])
             elif _INT_LITERAL.fullmatch(gs[i]):
@@ -225,7 +231,7 @@ def _vectors_match_typed(gold: pd.Series, out: pd.Series, rtol: float = 1e-2,
         return bool(np.all(ok))
 
     places = max(min(gold_decimals, _column_decimals(out)), min_decimals)
-    return bool(np.all(diff <= 10.0 ** -places * 1.000001 + atol + noise * np.abs(b)))
+    return bool(np.all(diff <= 10.0**-places * 1.000001 + atol + noise * np.abs(b)))
 
 
 def check_corretness(df_gt: pd.DataFrame, df: pd.DataFrame, rule: str = "typed") -> dict:
@@ -269,17 +275,125 @@ def check_corretness(df_gt: pd.DataFrame, df: pd.DataFrame, rule: str = "typed")
 
 
 # --------------------------------------------------------------------------
-# Driver (from eva_stage2_sf.py)
-# --------------------------------------------------------------------------
+
+COMPARISON_VERSION = "typed-keys-v1"
+
+
 def read_comparison_csv(path):
-    return pd.read_csv(path,dtype=str,keep_default_na=True)
+    """Only an empty CSV field denotes missing data in a warehouse export."""
+    with open(path, newline="", encoding="utf-8-sig") as handle:
+        header = next(csv.reader(handle), [])
+    if not header or len({name.casefold() for name in header}) != len(header):
+        raise ValueError("Empty or ambiguous result header")
+    result = pd.read_csv(
+        path, dtype=str, keep_default_na=False, na_values=[""], skip_blank_lines=False
+    )
+    if not result.index.equals(pd.RangeIndex(len(result))):
+        raise ValueError("Result records have more columns than their header")
+    return result
+
+
+_NUMBER_KEY = re.compile(r"[-+]?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?")
+
+
+def _key_value(value):
+    """Preserve text including padded IDs. Decimal comparison uses all digits."""
+    if _NUMBER_KEY.fullmatch(value):
+        try:
+            return (0, Decimal(value))
+        except InvalidOperation:
+            pass
+    return (1, value)
+
+
+def _key_fields(left, right, names):
+    # Most identifiers need no conversion. Avoid floats even when keys exceed
+    # the largest exactly representable integer in a double.
+    a, b = left[names].astype("string"), right[names].astype("string")
+    for name in names:
+
+        def needs_decimal(series):
+            variant = series.str.contains(r"[.eE+]|^-0$", regex=True, na=False)
+            return variant.any() and series[variant].str.fullmatch(_NUMBER_KEY.pattern).any()
+
+        if needs_decimal(a[name]) or needs_decimal(b[name]):
+            a[name] = a[name].map(_key_value, na_action="ignore")
+            b[name] = b[name].map(_key_value, na_action="ignore")
+    return a, b
+
+
+def _ordered(frame, keys, measures):
+    # Only non-unique keys need a secondary order. Choose it from the gold
+    # column order so spelling, column permutations and extra fields cannot
+    # change the pairing of otherwise equivalent rows.
+    by = keys.copy(deep=False)
+    if by.duplicated().any():
+        for name in measures:
+            by[name] = _sort_series_key(frame[name])
+    order = by.sort_values(list(by), kind="mergesort", na_position="last").index
+    return frame.loc[order].reset_index(drop=True), keys.loc[order].reset_index(drop=True)
 
 
 def compare_frames(gold, actual, keys, rule="typed"):
-    return check_corretness(sort_by_keys(gold,keys),sort_by_keys(actual,keys),rule)
+    """Apply a single column order and exact key policy across destinations."""
+    if rule not in ("typed", "rtol"):
+        raise ValueError(f"unknown comparison rule: {rule}")
+    expected = {c.casefold(): c for c in gold}
+    given = {c.casefold(): c for c in actual}
+    if len(expected) != len(gold.columns) or len(given) != len(actual.columns):
+        raise ValueError("Ambiguous result columns")
+    if not keys or any(k.casefold() not in expected for k in keys):
+        raise ValueError("Missing or unknown reference sort key")
+    if not given.keys() >= expected.keys() or len(actual) != len(gold):
+        missing = [name for k, name in expected.items() if k not in given]
+        return {
+            "status": "ok",
+            "rule": rule,
+            "match": False,
+            "matched": [],
+            "missed": missing,
+            "unmatched": [name for name in gold if name not in missing],
+        }
+    a = gold.reset_index(drop=True)
+    b = actual.loc[:, [given[k] for k in expected]].reset_index(drop=True)
+    b.columns = a.columns
+    if a.equals(b):
+        return {
+            "status": "ok",
+            "rule": rule,
+            "match": True,
+            "matched": list(a),
+            "missed": [],
+            "unmatched": [],
+        }
+    if rule == "rtol":
+        return check_corretness(sort_by_keys(a, keys), sort_by_keys(b, keys), rule)
+    names = [expected[k.casefold()] for k in keys]
+    measures = [c for c in a if c not in names]
+    ak, bk = _key_fields(a, b, names)
+    a, ak = _ordered(a, ak, measures)
+    b, bk = _ordered(b, bk, measures)
+    matched = []
+    unmatched = []
+    for name in a:
+        if name in names:
+            ok = ak[name].equals(bk[name])
+        else:
+            ok = a[name].equals(b[name]) or _vectors_match_typed(a[name], b[name])
+        (matched if ok else unmatched).append(name)
+    return {
+        "status": "ok",
+        "rule": rule,
+        "match": not unmatched,
+        "matched": matched,
+        "missed": [],
+        "unmatched": unmatched,
+    }
 
 
-def evaluate_stage2(folder, connector, database="elt", gt_folder="gt_snowflake", rule="typed", *, only=None):
+def evaluate_stage2(
+    folder, connector, database="elt", gt_folder="gt_snowflake", rule="typed", *, only=None
+):
     """Read the current warehouse for every successful Stage 1 task."""
     # ELT-Environment also loads just the comparison functions by file path.
     if __package__:
@@ -326,7 +440,11 @@ def evaluate_stage2(folder, connector, database="elt", gt_folder="gt_snowflake",
                 sql = Path("sql") / schema / f"{table}.sql"
                 with atomic_output(output) as pending:
                     connector.export_mart(
-                        database, schema, table, sql.read_text() if sql.is_file() else None, pending,
+                        database,
+                        schema,
+                        table,
+                        sql.read_text() if sql.is_file() else None,
+                        pending,
                     )
                 # Compare both CSVs as text, regardless of the driver types.
                 df = read_comparison_csv(output)
@@ -334,8 +452,9 @@ def evaluate_stage2(folder, connector, database="elt", gt_folder="gt_snowflake",
                 keys = table_keys(schema, table)
                 res = compare_frames(df_gt, df, keys, rule)
                 res["sort_keys"] = keys
+                res["comparison_version"] = COMPARISON_VERSION
                 results[schema][table] = res
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - report any driver failure per table
                 results[schema][table] = {"status": "error", "error": str(exc)}
             finally:
                 df_gt = df = None
