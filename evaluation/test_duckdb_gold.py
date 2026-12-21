@@ -125,6 +125,25 @@ class References(unittest.TestCase):
         self.assertIn("ambiguous", item["reason"])
         self.assertFalse(list(self.out.rglob("*.sql")))
 
+    def test_preserve_mixed_case_grading_files(self):
+        query = self.queries / "final.sql"
+        query.rename(self.queries / "Final.sql")
+        (record,) = draft(
+            [("duckdb", self.sql)],
+            self.root / "drafts",
+            ["tiny"],
+            {"tiny": self.counts},
+            evaluation=self.e,
+        )
+        self.assertEqual(record["source_file"], "final.sql")
+        self.assertEqual(record["model"], "Final")
+        self.assertEqual([p.name for p in (self.root / "drafts").rglob("*.sql")], ["Final.sql"])
+        self.stage()
+        self.assertEqual(self.build()["models"]["Final"]["rows"], 2)
+        release = self.root / "release"
+        freeze(self.out, release, ["tiny"], {"tiny": self.counts}, "v1", "reviewed", self.e)
+        self.assertEqual([f.name for f in release.rglob("*.csv")], ["Final.csv"])
+
     def test_existing_roster(self):
         base = Path(__file__).resolve().parent
         counts = json.loads((base / "table.json").read_bytes())

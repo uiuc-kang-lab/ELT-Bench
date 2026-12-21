@@ -18,11 +18,11 @@ from pathlib import Path
 import duckdb
 
 if __package__:
-    from .duckdb_reference_sql import inspect_sql
+    from .duckdb_reference_sql import inspect_sql, model_files
     from .duckdb_sources import HERE, identifier, private_root, selected, sha256
     from .freeze_duckdb import contract
 else:
-    from duckdb_reference_sql import inspect_sql
+    from duckdb_reference_sql import inspect_sql, model_files
     from duckdb_sources import HERE, identifier, private_root, selected, sha256
     from freeze_duckdb import contract
 
@@ -31,23 +31,22 @@ def plan(sql_root, task, counts, evaluation=HERE):
     if (sql_root / "inventory.json").exists() or (sql_root.parent / "inventory.json").exists():
         raise ValueError("Review drafts and place approved queries in a separate SQL directory")
     directory = sql_root / task
-    columns, _, definition = contract(evaluation, task)
+    columns, grading, definition = contract(evaluation, task)
+    files = model_files(directory)
     if (
         directory.is_symlink()
         or not directory.is_dir()
-        or {p.stem for p in directory.glob("*.sql")} != set(columns)
+        or set(files) != {name.casefold() for name in columns}
     ):
         raise ValueError(f"Provide exactly the required model queries for {task}")
     queries = {}
     for model in sorted(columns):
-        path = directory / (model + ".sql")
+        path = files[model.casefold()]
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"Invalid model file {task}/{model}")
         data = path.read_bytes()
         text = data.decode("utf-8-sig").strip().removesuffix(";")
-        if text.strip() == (evaluation / "sql" / task / path.name).read_text().strip().removesuffix(
-            ";"
-        ):
+        if text.strip() == grading[model].read_text().strip().removesuffix(";"):
             raise ValueError("Provide a transformation, not a grading query")
         if any(tok in text for tok in ("{{", "{%", "{#")):
             raise ValueError("Provide reviewed DuckDB SQL, without template expressions")

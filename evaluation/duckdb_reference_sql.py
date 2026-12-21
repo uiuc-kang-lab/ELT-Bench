@@ -84,6 +84,17 @@ def parse_root(arg):
     return dialect, Path(location).resolve()
 
 
+def model_files(directory):
+    """Index source filenames consistently on both Linux and case-insensitive drives."""
+    paths = {}
+    for path in directory.glob("*.sql"):
+        name = path.stem.casefold()
+        if name in paths:
+            raise ValueError(f"Ambiguous SQL files for {directory.name}/{name}")
+        paths[name] = path
+    return paths
+
+
 def draft(roots, output, tasks, counts, *, evaluation=HERE):
     if len({label for label, _ in roots}) != len(roots):
         raise ValueError("Use one reference root per dialect")
@@ -98,17 +109,19 @@ def draft(roots, output, tasks, counts, *, evaluation=HERE):
         staging = Path(tmp) / "drafts"
         staging.mkdir(mode=0o700)
         for task in tasks:
+            files = {dialect: model_files(root / task) for dialect, root in roots}
             for query in sorted((evaluation / "sql" / task).glob("*.sql")):
                 rel = Path(task) / query.name
                 for dialect, root in roots:
-                    candidate = root / rel
+                    candidate = files[dialect].get(query.stem.casefold())
                     record = {"dialect": dialect, "task": task, "model": query.stem}
                     inventory.append(record)
-                    if not candidate.exists():
+                    if candidate is None:
                         record["status"] = "missing"
                         continue
                     if candidate.is_symlink() or not candidate.resolve().is_relative_to(root):
                         raise ValueError(f"Unexpected source link for {rel}")
+                    record["source_file"] = candidate.name
                     data = candidate.read_bytes()
                     record["original_sha256"] = hashlib.sha256(data).hexdigest()
                     try:

@@ -59,7 +59,7 @@ The resolver finds matching model filenames and inlines their dependencies as CT
 
 ## 3. Review each transformation
 
-Read the task definition and source schema. Check grain, joins, null handling, dates, decimal precision and tie-breaking. Where SQL is missing, write a new implementation from those specifications. Record the reasoning behind disagreements between dialects. Keep reviewed queries under `$WORK/reviewed/<task>/<model>.sql`. Use DuckDB syntax over `main` source tables. Keep these files separate from the generated drafts.
+Read the task definition and source schema. Check grain, joins, null handling, dates, decimal precision and tie-breaking. Where SQL is missing, write a new implementation from those specifications. Record the reasoning behind disagreements between dialects. Keep reviewed queries under `$WORK/reviewed/<task>/<model>.sql`. Use DuckDB syntax over `main` source tables. Keep these files separate from the generated drafts. Input model names are matched case-insensitively. The exported reference filenames always follow the case of the grading queries.
 
 ```sh
 python evaluation/duckdb_gold.py --sources "$WORK/sources" \
