@@ -1,22 +1,22 @@
 """Checks against real DuckDB files with Airbyte protocol messages."""
 
 import argparse
-from contextlib import redirect_stdout
 import io
 import json
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import duckdb
 
 sys.path.insert(0, str(Path(__file__).parent / "duckdb"))
-import destination  # noqa: E402
-import register  # noqa: E402
-import benchmark  # noqa: E402
-import smoke  # noqa: E402
+import benchmark
+import destination
+import register
+import smoke
 
 
 def catalog(table="cars", mode="append"):
@@ -115,9 +115,9 @@ class Destination(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "No file"),
             patch("builtins.input", return_value=""),
             redirect_stdout(io.StringIO()),
+            smoke.probe_attempt(private, local) as handle,
         ):
-            with smoke.probe_attempt(private, local) as handle:
-                smoke.probe_mount(handle.work / "warehouse.duckdb", self.config)
+            smoke.probe_mount(handle.work / "warehouse.duckdb", self.config)
         self.assertEqual(list(local.iterdir()), [marker])
         self.assertEqual(marker.read_text(), "sentinel")
 
@@ -282,6 +282,44 @@ class Destination(unittest.TestCase):
         self.assertEqual(
             json.loads(args.output.read_bytes()), {"definition_id": register.identifier(definition)}
         )
+
+    def test_registration_scopes_application_credentials_to_token_request(self):
+        settings = self.root / "app.json"
+        credentials = {"workspace_id": "d" * 32, "client_id": "id", "client_secret": "sensitive"}
+        settings.write_text(json.dumps(credentials))
+        args = argparse.Namespace(
+            server="http://localhost:8000/",
+            airbyte_credential=settings,
+            image="local/elt-bench-duckdb:0.1",
+            output=self.root / "dest.json",
+            apply=False,
+        )
+        opener = Mock()
+        opener.open.side_effect = [
+            io.BytesIO(b'{"access_token":"private-token"}'),
+            io.BytesIO(json.dumps({"destinationDefinitionId": "a" * 32}).encode()),
+        ]
+        with redirect_stdout(io.StringIO()) as report:
+            register.register(args, opener)
+            opener.open.assert_not_called()
+            args.apply = True
+            register.register(args, opener)
+        first, second = [call.args[0] for call in opener.open.call_args_list]
+        self.assertEqual(first.full_url, "http://localhost:8000/api/public/v1/applications/token")
+        self.assertEqual(json.loads(first.data)["client_secret"], "sensitive")
+        self.assertNotIn("workspace_id", json.loads(first.data))
+        self.assertIsNone(first.get_header("Authorization"))
+        self.assertEqual(second.get_header("Authorization"), "Bearer private-token")
+        visible = report.getvalue() + args.output.read_text() + second.data.decode()
+        for secret in ("private-token", "sensitive", "client_secret"):
+            self.assertNotIn(secret, visible)
+        for bad in ({}, {"client_id": "a"}, {**credentials, "username": "x"}):
+            with self.assertRaises(ValueError):
+                register.authorization(args.server, bad, opener)
+        self.assertEqual(opener.open.call_count, 2)
+        opener.open.side_effect = [io.BytesIO(b'{"access_token":""}')]
+        with self.assertRaisesRegex(ValueError, "token"):
+            register.authorization(args.server, credentials, opener)
 
 
 class Workload(unittest.TestCase):

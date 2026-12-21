@@ -1,8 +1,8 @@
 """Register the custom destination once in a dedicated Airbyte workspace."""
 
 import argparse
-from base64 import b64encode
 import json
+from base64 import b64encode
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -21,12 +21,46 @@ def identifier(value):
     return str(parsed)
 
 
+def authorization(origin, credentials, opener):
+    """Keep application secrets and short-lived tokens out of the generated settings."""
+    application = {"client_id", "client_secret"}
+    basic = {"username", "password"}
+    if bool(application & credentials.keys()) == bool(basic & credentials.keys()):
+        raise ValueError("Provide one set of Airbyte operator credentials")
+    fields = application if application & credentials.keys() else basic
+    for key in fields:
+        value = credentials.get(key)
+        if not isinstance(value, str) or not value.strip() or value.strip().startswith("<"):
+            raise ValueError("Expected Airbyte operator credentials")
+    if fields == basic:
+        pair = f"{credentials['username']}:{credentials['password']}"
+        return "Basic " + b64encode(pair.encode()).decode()
+    request = Request(
+        origin + "/api/public/v1/applications/token",
+        data=json.dumps(
+            {
+                "client_id": credentials["client_id"],
+                "client_secret": credentials["client_secret"],
+                "grant-type": "client_credentials",
+            }
+        ).encode(),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+    )
+    with opener.open(request, timeout=30) as response:
+        body = json.load(response)
+    token = body.get("access_token") if isinstance(body, dict) else None
+    if not isinstance(token, str) or not token or any(c.isspace() for c in token):
+        raise ValueError("Missing or invalid Airbyte application token")
+    return "Bearer " + token
+
+
 def register(args, opener):
     server = urlsplit(args.server)
     if (
         server.scheme not in {"http", "https"}
         or not server.hostname
         or server.username is not None
+        or server.password is not None
         or server.query
         or server.fragment
         or server.path.strip("/")
@@ -52,16 +86,13 @@ def register(args, opener):
         return
     if args.output.exists() or args.output.is_symlink():
         raise FileExistsError("Reuse the existing definition or select an unused --output")
-    user, password = credentials["username"], credentials["password"]
-    if any(not v or not v.strip() or v.strip().startswith("<") for v in (user, password)):
-        raise ValueError("Expected Airbyte operator credentials")
-    token = b64encode(f"{user}:{password}".encode()).decode()
+    auth = authorization(args.server.rstrip("/"), credentials, opener)
     request = Request(
         url,
         data=json.dumps(payload).encode(),
         headers={
             "Content-Type": "application/json",
-            "Authorization": "Basic " + token,
+            "Authorization": auth,
         },
     )
     args.output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
