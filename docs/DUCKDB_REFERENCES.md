@@ -103,6 +103,17 @@ The `duckdb-flat-v1` content rule uses case-insensitive field names and sorts th
 
 The standard layout requires the same fields on every record. A trusted Airbyte load can also contain flat objects with varying fields. Some file connectors omit keys for missing values. In that case the publisher pins `duckdb-sparse-v1` and a separate probe on the affected stream. Each row encodes sorted pairs of field names and values. An omitted field, an explicit null and an empty string give distinct hashes. The union of field names is checked too. A graded run always uses the pinned layout. Staged releases require the standard layout.
 
+After connector metadata is removed, a blank source row may have no remaining fields. In a trusted sparse stream this still contributes one row and one empty sequence of pairs. The stream must contain a named data field somewhere. An absent payload, a nested value and a wholly empty field inventory are rejected.
+
 Keep these fingerprints private. They identify content for reproducibility and cannot attest to the origin of an input.
 
 For a small source update, use `--reuse "$PREVIOUS" --reuse-sha256 "$PREVIOUS_PIN"` with a new version and output path. The previous release must cover the selected tasks using the same origin, configuration, rule, probe, counts and DuckDB version. Only unchanged database bytes can reuse their stream fingerprints. A changed database is read in full. A changed configuration or rule requires a fresh build.
+
+### Diagnose an archive and connector mismatch
+
+Compare data at the source boundary before running the transformation. Capture the connector image, declared source types, stream names, sync mode and input digests. Qualify captured files by both task and stream. Distinct streams can have names that differ only in capitalization on a case-insensitive filesystem.
+
+* Verify that omitted columns really are empty in the source. Compare nulls, counts and duplicate multiplicities.
+* Check date separators, timestamp precision, time zones, boolean encodings and the declared precision of numeric columns. Check the actual column order when an import assigns a header by position.
+* If the trusted transformation needs a type projection, verify it against the source contract and record it separately. Keep the original payload and its unmodified source fingerprint. Never select a conversion by the model score.
+* Keep the source and output pins independent. A passing output comparison alone cannot validate a load. A replay with synthetic checkpoints cannot establish that a scheduler can deliver those records.

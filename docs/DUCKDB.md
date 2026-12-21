@@ -69,6 +69,17 @@ python setup/duckdb/smoke.py --probe-airbyte-mount "$ELT_AIRBYTE_LOCAL_ROOT"
 
 Use the printed path and schema for a connection check with the registered destination. Wait for the remote worker to stop before continuing the probe. The probe checks that a fresh database appeared on the host **before** starting a local writer. Stop and repair the mount if this fails. The path check alone cannot establish that a scheduled sync works.
 
+### Verify one complete scheduler run
+
+Use a disposable workspace with a reviewed operator pipeline. Keep it separate from solver attempts. Confirm that the worker can fetch every pinned source image before timing a study. A first-time image download can outlast a gateway timeout. If discovery times out, check the worker events and wait for the outstanding request to settle. Inspect existing resources and job status before retrying. Repeating a successful append can duplicate records.
+
+1. Start with an empty attempt directory. Run Terraform and verify that each connection belongs to this workspace. A successful apply can leave the directory empty until the first connection check or sync.
+2. Submit one sync at a time. Record each scheduler job ID and wait for terminal success. After the writer exits, reopen the database read-only. Confirm that the new stream and every earlier stream are still present.
+3. Give dbt the same file after the final sync. Stop the worker, finalize the snapshot, then grade twice from separate processes and separate result directories. Verify both content checks, all model verdicts, and the unchanged snapshot hash.
+4. On disposable copies, change one source value without changing the row count and change one model value with the raw input intact. The first control should block the model and the second should fail comparison. Record both controls outside the agent's workspace.
+
+Preserve failed attempts and their timing. Dispose only of resources owned by this test once its jobs have stopped. Report scheduler tests, offline connector replays and model-driven attempts separately.
+
 ## 3. Prepare the agent and check every assignment
 
 ```sh
