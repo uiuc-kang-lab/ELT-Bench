@@ -67,15 +67,18 @@ After successful installation, you can confirm the installation by running:
 
 ### Set up data destination
 
-ELT-Bench ships destination-specific configurations for three data warehouses. All three
-use the single shared set of schema descriptions in `./elt-bench/schemas`; the warehouse
-directories differ only in the destination block of each `config.yaml`:
+ELT-Bench ships three cloud configurations and supports a persistent DuckDB
+destination. All four use the schema descriptions under `./elt-bench/schemas`.
+DuckDB uses the Snowflake task definitions with its own generated destination,
+load checks and scoring policy. Start with the [DuckDB operator guide](docs/DUCKDB.md)
+for image setup, worker storage and reference preparation.
 
 | Version | Benchmark folder | Config generator |
 | --- | --- | --- |
 | Snowflake | `./elt-bench/snowflake` | `python write_config.py --destination snowflake` |
 | Databricks | `./elt-bench/databricks` | `python write_config.py --destination databricks` |
 | Redshift | `./elt-bench/redshift` | `python write_config.py --destination redshift` |
+| DuckDB | `./elt-bench/snowflake` | [Generate a scoped DuckDB workspace](docs/DUCKDB.md#3-prepare-the-agent-and-check-every-assignment) |
 
 Set up whichever destination you plan to evaluate against.
 
