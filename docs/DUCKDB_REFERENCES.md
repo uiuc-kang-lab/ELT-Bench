@@ -56,3 +56,21 @@ python evaluation/freeze_duckdb.py --trusted-dir "$WORK/trusted" \
 ```
 
 Compare outputs with the pinned warehouse releases and independently verify input content. Review every difference, including those between the published warehouses. Check deliberate errors as well as correct originals. A preview digest identifies a set of files. Approval requires the review evidence. Pin the approved manifest **before** any scored run. Keep earlier releases and their review records intact.
+
+## 5. Check source values before awarding model credit
+
+Build a separate content file and record its printed SHA-256 in the run settings. Use `--sources "$WORK/sources"` to check the archived source distribution offline. Use `--trusted-dir "$INDEPENDENT_LOADS"` instead for an independently validated Airbyte load with each source's live casts and key names. The report records which one you chose. A run against archived extracts cannot establish live sync fidelity.
+
+```sh
+python evaluation/eva_stage1_duckdb.py --sources "$WORK/sources" \
+  --version "$VERSION" --output "$WORK/source-content.json" --only "$TASK"
+
+python evaluation/eva.py --db-type duckdb --folder "$RUN" --only "$TASK" \
+  --reference-set duckdb --gt-folder "$WORK/approved" \
+  --manifest-sha256 "$OUTPUT_PIN" \
+  --content-reference "$WORK/source-content.json" --content-sha256 "$CONTENT_PIN"
+```
+
+The default historical check only counts rows. Reports distinguish `counts_only` from `content`. A content pin in the launch record requires the matching manifest. A failed source check blocks every model for that task. Stage 2 reopens the retained snapshot, reruns each grading query, and checks that the snapshot and references stayed unchanged. The typed comparison aligns columns before sorting, matches declared keys exactly with equivalent decimal spellings, preserves padded IDs, and treats only empty CSV fields as missing. The historical `--rule rtol` uses the earlier numeric tolerances.
+
+The `duckdb-flat-v1` content rule uses case-insensitive field names and sorts them. It ignores ingestion fields prefixed with `_airbyte_` and `_ab_`, plus MongoDB's `_id`. Only the payload is inspected. Numbers keep their original JSON token text, booleans use lowercase text, and JSON null stays distinct from a string. Every record must contain the same fields. Nested objects and arrays are unsupported and fail closed. Each row is encoded as a compact UTF-8 JSON array, then hashed with SHA-256. The fingerprint covers the rule, columns, row count and sum of the full row hashes. Addition makes row order irrelevant and preserves duplicate counts. Keep these fingerprints private. They identify content for reproducibility and cannot attest to the origin of an input.

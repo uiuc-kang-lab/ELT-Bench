@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import csv
-from pathlib import Path
 import sys
+from pathlib import Path
 
 if __package__:
     from .db_connectors import BaseConnector
@@ -12,7 +12,7 @@ else:
     from db_connectors import BaseConnector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agents"))
-from common.duckdb_store import (  # noqa: E402
+from common.duckdb_store import (
     Snapshot,
     digest,
     open_read_only,
@@ -69,11 +69,29 @@ class DuckDBConnector(BaseConnector):
 
     def identity(self):
         return {
-            task: dict(
-                attempt=entry.attempt, sha256=entry.sha256, inputs_sha256=entry.inputs_sha256
-            )
+            task: {
+                "attempt": entry.attempt,
+                "sha256": entry.sha256,
+                "inputs_sha256": entry.inputs_sha256,
+            }
             for task, entry in self.snapshots.items()
         }
+
+    def check_content(self, task, reference):
+        if __package__:
+            from .eva_stage1_duckdb import check_task
+        else:
+            from eva_stage1_duckdb import check_task
+        return check_task(self._database(task), reference)
+
+    def verify_unchanged(self):
+        """Detect file replacements and reopened writers during a grade."""
+        self.close()
+        for task, entry in self.snapshots.items():
+            if entry.path is not None:
+                validate_file(entry.path)
+                if digest(entry.path) != entry.sha256:
+                    raise ValueError(f"Warehouse changed during grading for {task}")
 
     def _database(self, task):
         entry = self.snapshots[task]

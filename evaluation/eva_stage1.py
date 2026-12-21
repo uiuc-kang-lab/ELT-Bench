@@ -26,17 +26,30 @@ def write_message(message, log_file):
         f.write(message + "\n")
 
 
-def evaluate_stage1(folder, database, connector, table_list, schemas, skip_missing_schema=False):
+def evaluate_stage1(
+    folder,
+    database,
+    connector,
+    table_list,
+    schemas,
+    skip_missing_schema=False,
+    *,
+    content_check=None,
+):
     directory = result_directory(folder)
     log = directory / "results.log"
     log.unlink(missing_ok=True)
     (directory / "stage2.json").unlink(missing_ok=True)
     (directory / "report.json").unlink(missing_ok=True)
     with atomic_output(log) as pending:
-        _check_sources(pending, database, connector, table_list, schemas, skip_missing_schema)
+        _check_sources(
+            pending, database, connector, table_list, schemas, skip_missing_schema, content_check
+        )
 
 
-def _check_sources(log_file, database, connector, table_list, schemas, skip_missing_schema):
+def _check_sources(
+    log_file, database, connector, table_list, schemas, skip_missing_schema, content_check
+):
     for schema in schemas:
         tables = table_list[schema]
         if connector.verify_schema(database, schema):
@@ -66,6 +79,8 @@ def _check_sources(log_file, database, connector, table_list, schemas, skip_miss
                 f"Incorrect_size_tables: {wrong}",
                 log_file,
             )
+        elif content_check is not None and not content_check(schema):
+            write_message(f"Error: {schema} source content mismatch", log_file)
         else:
             write_message(
                 f"Success: {schema} schema and tables verified. Success tables: {success}", log_file

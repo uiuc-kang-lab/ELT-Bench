@@ -13,7 +13,7 @@ import duckdb
 import eva
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agents"))
-from common.duckdb_store import (  # noqa: E402
+from common.duckdb_store import (
     DATABASE,
     SNOWFLAKE_MANIFEST,
     declare_run,
@@ -21,9 +21,9 @@ from common.duckdb_store import (  # noqa: E402
     read_run,
     warehouse_attempt,
 )
-from db_connectors import get_connector  # noqa: E402
-from duckdb_connector import map_query  # noqa: E402
-from freeze_duckdb import MANIFEST, contract, freeze  # noqa: E402
+from db_connectors import get_connector
+from duckdb_connector import map_query
+from freeze_duckdb import MANIFEST, contract, freeze
 
 HERE = Path(__file__).resolve().parent
 
@@ -333,3 +333,54 @@ class DuckEvaluation(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 map_query(query, "trains", "trains")
+
+    def test_source_edit_blocks_the_right_mart_and_invalidates_separate_stage_two(self):
+        from eva_stage1_duckdb import build
+
+        trusted = self.root / "trusted"
+        trusted.mkdir()
+        path = trusted / "trains.duckdb"
+        populate(path)
+        with duckdb.connect(str(path)) as db:
+            db.execute("""create or replace table main._airbyte_raw_train as
+                 select json_object('id',i,'amt',cast('12345678901234567890.123' as decimal(30,3))) as _airbyte_data
+                 from (values (1),(2)) as r(i)""")
+        shutil.copyfile(path, self.db)
+        ref = build(trusted, ["trains"], {"trains": {"train": 2}}, staged=False, version="fixture")
+        manifest = self.root / "content.json"
+        manifest.write_text(json.dumps(ref))
+        args = ["--content-reference", str(manifest), "--content-sha256", digest(manifest)]
+        self.assertTrue(self.run_file(*args)["trains"]["trains"]["match"])
+        report = json.loads((self.out / "report.json").read_text())
+        self.assertEqual(report["load_check"], "content")
+        self.assertEqual(report["models_passed"], 1)
+        self.assertTrue(self.run_file(*args, "--stage", "2")["trains"]["trains"]["match"])
+        with self.assertRaisesRegex(ValueError, "stale"):
+            self.run_file("--stage", "2")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            self.run_file(*args[:-1], "0" * 64)
+        self.assertFalse((self.out / "report.json").exists())
+        with duckdb.connect(str(self.db)) as db:
+            db.execute("""update main._airbyte_raw_train set _airbyte_data=
+                replace(_airbyte_data::varchar,'890.123','890.124')::json
+                where _airbyte_data->>'id'='1' """)
+        self.assertEqual(self.run_file(*args), {})
+        report = json.loads((self.out / "report.json").read_text())
+        self.assertEqual(report["tasks"]["trains"]["transformation"], "blocked")
+        self.assertEqual((report["models_passed"], report["models_total"]), (0, 1))
+        details = json.loads((self.out / "stage1_content.json").read_text())
+        self.assertEqual(details["tasks"]["trains"]["streams"]["train"]["status"], "changed")
+        self.assertTrue(self.run_file()["trains"]["trains"]["match"])
+        self.assertEqual(
+            json.loads((self.out / "report.json").read_text())["load_check"], "counts_only"
+        )
+        self.assertFalse((self.out / "stage1_content.json").exists())
+
+    def test_immutable_file_throughout_evaluation(self):
+        populate(self.db)
+        db = get_connector("duckdb", {"tasks": ["trains"], "file": self.db})
+        db.verify_unchanged()
+        with duckdb.connect(str(self.db)) as other:
+            other.execute("UPDATE elt_models.trains SET direction='edited'")
+        with self.assertRaisesRegex(ValueError, "changed during grading"):
+            db.verify_unchanged()

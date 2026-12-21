@@ -1,0 +1,298 @@
+"""Build and check private, order-independent DuckDB source-content receipts.
+
+The source for a release is either a verified staged input distribution or an
+independent Airbyte load. Keep the latter distinct when a source applies type
+conversions. The comparison never reads transformed models or cloud hashes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+
+import duckdb
+
+if __package__:
+    from .duckdb_connector import open_read_only
+    from .duckdb_sources import HERE, identifier, private_root, selected, sha256
+else:
+    from duckdb_connector import open_read_only
+    from duckdb_sources import HERE, identifier, private_root, selected, sha256
+
+
+RULE = "duckdb-flat-v1"
+ENCODE = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode
+PROBE = (
+    '{"B":"0007","a":12345678901234567890.123,"c":null,"d":"NA"}',
+    '{"b":"7","A":0,"D":"☃","c":"2026-01-01 23:59:59.123456"}',
+)
+
+
+def _fields(pairs):
+    obj = {}
+    for key, value in pairs:
+        name = key.casefold()
+        if name in obj:
+            raise ValueError("Ambiguous raw record fields")
+        obj[name] = value
+    return obj
+
+
+def _invalid_number(_):
+    raise ValueError("Invalid JSON number")
+
+
+# Keep the exact text of numeric tokens. Converting a JSON decimal through
+# binary floating point first can make changes to the low digits invisible.
+DECODE = json.JSONDecoder(
+    object_pairs_hook=_fields, parse_int=str, parse_float=str, parse_constant=_invalid_number
+).decode
+
+
+def _record(text, mongo):
+    if text is None:
+        raise ValueError("Missing record payload")
+    obj = DECODE(text)
+    if not isinstance(obj, dict):
+        raise TypeError("Expected a flat record")
+    data = {
+        k: v
+        for k, v in obj.items()
+        if not k.startswith(("_airbyte_", "_ab_")) and not (mongo and k == "_id")
+    }
+    if not data or any(isinstance(v, (list, dict)) for v in data.values()):
+        raise ValueError("Expected a nonempty flat record")
+    return {k: ("true" if v else "false") if isinstance(v, bool) else v for k, v in data.items()}
+
+
+def _summary(columns, n, total):
+    # Addition retains multiplicity, unlike XOR. Python integers never wrap.
+    stamp = ENCODE([RULE, columns, n, str(total)]).encode()
+    return {"columns": list(columns), "rows": n, "sha256": hashlib.sha256(stamp).hexdigest()}
+
+
+def _fingerprint(rows, mongo=False, columns=None):
+    names = tuple(columns) if columns else None
+    keys = set(names) if names else None
+    n = total = 0
+    for text in rows:
+        data = _record(text, mongo)
+        if names is None:
+            names = tuple(sorted(data))
+            keys = set(names)
+        if len(data) != len(names) or data.keys() != keys:
+            raise ValueError("Missing or unexpected record field")
+        row = ENCODE([data[k] for k in names])
+        total += int.from_bytes(hashlib.sha256(row.encode()).digest(), "big")
+        n += 1
+    if not names:
+        raise ValueError("Cannot infer fields in an empty stream")
+    return _summary(names, n, total)
+
+
+def _values(cursor):
+    while batch := cursor.fetchmany(8192):
+        for (text,) in batch:
+            yield text
+
+
+def _from_columns(db, table, columns, mongo=False):
+    # The distribution stores plain CSV inputs as strings. Project these in
+    # DuckDB in one pass. Other types go through the same JSON decoder used
+    # for Airbyte so timestamps and numbers retain their serialized value.
+    relation = "main." + identifier(table)
+    description = db.execute(f"select * from {relation} limit 0").description
+    names = {d[0].casefold(): d[0] for d in description}
+    if len(names) != len(description) or [d[0] for d in description] != columns:
+        raise ValueError("Staged fields disagree with receipt")
+    keys = sorted(names)
+    if any(str(d[1]) != "VARCHAR" for d in description) or any(
+        k.startswith(("_airbyte_", "_ab_")) or (mongo and k == "_id") for k in keys
+    ):
+        return _fingerprint(
+            _values(db.execute(f"select to_json(s)::varchar from {relation} as s")), mongo
+        )
+    selection = ", ".join(identifier(names[name]) for name in keys)
+    cur = db.execute(f"select to_json([{selection}])::varchar from {relation}")
+    n = total = 0
+    for row in _values(cur):
+        # DuckDB prints uppercase hex for a few escaped control characters.
+        if "\\u00" in row:
+            row = ENCODE(json.loads(row))
+        total += int.from_bytes(hashlib.sha256(row.encode()).digest(), "big")
+        n += 1
+    return _summary(keys, n, total)
+
+
+def fingerprint_table(db, name, mongo, columns=None):
+    table = "main." + identifier("_airbyte_raw_" + name)
+    sql = f"SELECT _airbyte_data::VARCHAR FROM {table}"
+    return _fingerprint(_values(db.execute(sql)), mongo, columns)
+
+
+def _receipt(stage, task, counts):
+    root = stage / task
+    path = root / "sources.duckdb"
+    receipt = root / "inputs.json"
+    if any(p.is_symlink() for p in (root, path, receipt)):
+        raise ValueError("Unexpected source link")
+    meta = json.loads(receipt.read_bytes())
+    if (
+        meta["format"] != 1
+        or meta["task"] != task
+        or meta["sha256"] != sha256(path)
+        or {k: v["rows"] for k, v in meta["streams"].items()}
+        != {k.casefold(): v for k, v in counts.items()}
+    ):
+        raise ValueError(f"Invalid input receipt for {task}")
+    return path, meta
+
+
+def task_fingerprints(root, task, counts, staged):
+    """Compute a complete inventory before publishing any stream for a task."""
+    import yaml
+
+    config = HERE.parent / "elt-bench/snowflake" / task / "config.yaml"
+    mongo = {
+        s.casefold()
+        for s in yaml.safe_load(config.read_bytes())
+        .get("mongodb", {})
+        .get("config", {})
+        .get("tables", [])
+    }
+    streams = {}
+    if staged:
+        path, meta = _receipt(root, task, counts)
+        if meta["config_sha256"] != sha256(config):
+            raise ValueError(f"Configuration changed for {task}")
+        before = meta["sha256"]
+    else:
+        path = root / (task + ".duckdb")
+        if path.is_symlink():
+            raise ValueError("Unexpected database link")
+        before = sha256(path)
+    with open_read_only(path) as db:
+        if not staged:
+            names = db.execute("""select lower(table_name) from information_schema.tables
+                 where table_schema='main' and table_catalog=current_database()
+                   and table_type='BASE TABLE' and starts_with(lower(table_name),'_airbyte_raw_')""").fetchall()
+            if {name for (name,) in names} != {"_airbyte_raw_" + k.casefold() for k in counts}:
+                raise ValueError(f"Unexpected raw inventory in {task}")
+        for stream, expected in sorted(counts.items()):
+            k = stream.casefold()
+            if staged:
+                rec = _from_columns(db, k, meta["streams"][k]["columns"], k in mongo)
+            else:
+                rec = fingerprint_table(db, k, k in mongo)
+            if rec["rows"] != expected:
+                raise ValueError(f"Unexpected row count for {task}.{k}")
+            streams[k] = {**rec, "mongo": k in mongo}
+    if sha256(path) != before:
+        raise ValueError(f"Input database changed for {task}")
+    return {"source_sha256": before, "config_sha256": sha256(config), "streams": streams}
+
+
+def build(root, tasks, counts, *, staged, version):
+    if not version.strip() or not tasks:
+        raise ValueError("A named release and tasks are required")
+    entries = {}
+    for task in tasks:
+        entries[task] = task_fingerprints(root, task, counts[task], staged)
+        print(task, len(entries[task]["streams"]), "streams", flush=True)
+    return {
+        "warehouse": "duckdb",
+        "version": version,
+        "origin": "staged" if staged else "airbyte",
+        "duckdb": duckdb.__version__,
+        "rule": RULE,
+        "probe": _fingerprint(PROBE),
+        "tasks": entries,
+    }
+
+
+def load(path, pin, tasks, counts):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Expected a source reference file")
+    data = path.read_bytes()
+    if not pin or hashlib.sha256(data).hexdigest() != pin:
+        raise ValueError("Source content reference digest mismatch")
+    meta = json.loads(data)
+    if (
+        meta.get("warehouse") != "duckdb"
+        or meta.get("rule") != RULE
+        or not meta.get("version")
+        or meta.get("probe") != _fingerprint(PROBE)
+        or meta.get("origin") not in {"airbyte", "staged"}
+    ):
+        raise ValueError("Incompatible source content reference")
+    for task in tasks:
+        expected = {k.casefold(): n for k, n in counts[task].items()}
+        info = meta["tasks"].get(task, {})
+        spec = info.get("streams", {})
+        if not expected or {k: v["rows"] for k, v in spec.items()} != expected:
+            raise ValueError(f"Incomplete source content reference for {task}")
+        config = HERE.parent / "elt-bench/snowflake" / task / "config.yaml"
+        if info["config_sha256"] != sha256(config):
+            raise ValueError(f"Outdated configuration for {task}")
+        for stream in spec.values():
+            columns = stream["columns"]
+            if (
+                not columns
+                or columns != sorted(set(columns))
+                or not re.fullmatch("[a-f0-9]{64}", stream["sha256"])
+                or not isinstance(stream["mongo"], bool)
+            ):
+                raise ValueError("Invalid stream fingerprint")
+    return meta
+
+
+def check_task(db, reference):
+    result = {}
+    for name, expected in reference["streams"].items():
+        try:
+            rec = fingerprint_table(db, name, expected["mongo"], expected["columns"])
+            matched = all(rec[k] == expected[k] for k in ("columns", "rows", "sha256"))
+            result[name] = {
+                "status": "ok" if matched else "changed",
+                "match": matched,
+                "rows": rec["rows"],
+                "sha256": rec["sha256"],
+            }
+        except (ValueError, duckdb.Error, TypeError, UnicodeError) as e:
+            # Do not echo source data, SQL strings or private operator paths.
+            result[name] = {"status": "error", "error": type(e).__name__, "match": False}
+    return {"match": bool(result) and all(r["match"] for r in result.values()), "streams": result}
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    inputs = p.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--sources", type=Path, help="Independent staged source databases")
+    inputs.add_argument("--trusted-dir", type=Path, help="Independent original Airbyte loads")
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--version", required=True)
+    p.add_argument("--only")
+    args = p.parse_args(argv)
+    counts = json.loads((HERE / "table.json").read_bytes())
+    tasks = selected(args.only, counts)
+    output = private_root(args.output)
+    root = private_root(args.sources or args.trusted_dir)
+    if args.output.is_symlink() or output.exists() or output.is_relative_to(root):
+        raise FileExistsError("Choose a new reference path outside the input directory")
+    data = build(root, tasks, counts, staged=bool(args.sources), version=args.version)
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        pending = Path(tmp) / "content.json"
+        pending.write_text(json.dumps(data, sort_keys=True, indent=2) + "\n")
+        pending.chmod(0o400)
+        os.link(pending, output)
+    print("Content reference SHA-256", sha256(output))
+
+
+if __name__ == "__main__":
+    main()

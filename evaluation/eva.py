@@ -63,10 +63,18 @@ def parse_args(argv=None, *, stage=None):
         help="Frozen native references or explicit Snowflake compatibility",
     )
     db.add_argument("--manifest-sha256", help="Require this frozen native manifest digest")
+    db.add_argument(
+        "--content-reference",
+        type=Path,
+        help="DuckDB Stage 1 content manifest, kept outside worker mounts",
+    )
+    db.add_argument("--content-sha256", help="Expected SHA-256 of the content manifest")
     args = parser.parse_args(argv)
     args.use_run_policy = args.reference_set is None and args.gt_folder is None
     args.roster = None
     if args.db_type == "duckdb":
+        if args.content_sha256 and not args.content_reference:
+            parser.error("--content-sha256 requires --content-reference")
         if args.credential or args.skip_missing_schema:
             parser.error("DuckDB requires no cloud credentials and cannot skip missing attempts")
         if args.duckdb_file and (
@@ -91,6 +99,8 @@ def parse_args(argv=None, *, stage=None):
         or args.duckdb_file
         or args.reference_set
         or args.manifest_sha256
+        or args.content_reference
+        or args.content_sha256
     ):
         parser.error("Use --db-type duckdb with DuckDB storage options")
     return args
@@ -136,6 +146,11 @@ def check_run(args):
         args.gt_folder = (EVALUATION_DIR / "agent_results" / f"gt_{policy}").resolve()
     if policy != args.reference_set:
         raise ValueError("Reference policy differs from the declared DuckDB run")
+    content_pin = settings.get("content_sha256")
+    if content_pin:
+        if not args.content_reference or args.content_sha256 not in (None, content_pin):
+            raise ValueError("Provide the source content reference pinned for this run")
+        args.content_sha256 = content_pin
     pin = settings.get("manifest_sha256")
     if pin:
         if args.manifest_sha256 and args.manifest_sha256 != pin:
@@ -174,12 +189,28 @@ def finish_report(args, directory, tasks, snapshots, results):
             "load": "passed" if marts is not None else "failed",
             "transformation": transformation,
         }
+    evidence = ["results.log", "stage1.json", "references.json", "stage2.json"]
+    if args.content_reference:
+        evidence.append("stage1_content.json")
     passed = sum(o["transformation"] == "passed" for o in outcomes.values())
     errors = sum(o["transformation"] == "error" for o in outcomes.values())
     write_json(
         directory / "report.json",
         {
-            "version": 1,
+            "version": 2,
+            "load_check": "content" if args.content_reference else "counts_only",
+            "content_sha256": args.content_sha256,
+            "content_pinned_at_launch": bool(
+                args.roster and args.roster["settings"].get("content_sha256")
+            ),
+            "models_total": sum(
+                len(list((EVALUATION_DIR / "sql" / t).glob("*.sql"))) for t in tasks
+            ),
+            "models_passed": sum(
+                m.get("status") == "ok" and m.get("match") is True
+                for tables in results.values()
+                for m in tables.values()
+            ),
             "run": None if args.duckdb_file else args.run_id,
             "reference_set": args.reference_set,
             "rule": args.rule,
@@ -192,10 +223,7 @@ def finish_report(args, directory, tasks, snapshots, results):
             "transformation_passed": passed,
             "transformation_errors": errors,
             "tasks": outcomes,
-            "evidence_sha256": {
-                name: file_digest(directory / name)
-                for name in ("results.log", "stage1.json", "references.json", "stage2.json")
-            },
+            "evidence_sha256": {name: file_digest(directory / name) for name in evidence},
         },
     )
     print(
@@ -227,6 +255,20 @@ def evaluate(args, directory, counts, tasks, connector):
     log = directory / "results.log"
     receipt = directory / "stage1.json"
     run_load = args.stage in ("all", "1")
+    content_file = directory / "stage1_content.json"
+    content_check = None
+    if args.content_reference:
+        if __package__:
+            from .eva_stage1_duckdb import load
+        else:
+            from eva_stage1_duckdb import load
+        reference = load(args.content_reference, args.content_sha256, tasks, counts)
+        checked = {t: {"match": False, "status": "blocked_by_counts"} for t in tasks}
+
+        def content_check(task):
+            checked[task] = connector.check_content(task, reference["tasks"][task])
+            return checked[task]["match"]
+
     if run_load:
         receipt.unlink(missing_ok=True)
         evaluate_stage1(
@@ -236,7 +278,19 @@ def evaluate(args, directory, counts, tasks, connector):
             counts,
             tasks,
             skip_missing_schema=args.skip_missing_schema,
+            content_check=content_check,
         )
+        if args.content_reference:
+            write_json(
+                content_file,
+                {
+                    "rule": reference["rule"],
+                    "origin": reference["origin"],
+                    "version": reference["version"],
+                    "reference_sha256": args.content_sha256,
+                    "tasks": checked,
+                },
+            )
     if not log.is_file():
         raise FileNotFoundError(f"Stage 1 results do not exist: {log}")
     if args.db_type == "duckdb":
@@ -248,11 +302,17 @@ def evaluate(args, directory, counts, tasks, connector):
             "reference_set": args.reference_set,
             "manifest_pin": args.manifest_sha256,
             "raw_counts": {t: counts[t] for t in tasks},
+            "content_pin": args.content_sha256,
+            "content_check_sha256": file_digest(EVALUATION_DIR / "eva_stage1_duckdb.py")
+            if args.content_reference
+            else None,
+            "content_report_sha256": file_digest(content_file) if args.content_reference else None,
             "log_sha256": file_digest(log),
             "stage1_sha256": file_digest(EVALUATION_DIR / "eva_stage1.py"),
             "connector_sha256": file_digest(EVALUATION_DIR / "duckdb_connector.py"),
         }
         if run_load:
+            connector.verify_unchanged()
             write_json(receipt, binding)
         elif not receipt.is_file() or json.loads(receipt.read_bytes()) != binding:
             raise ValueError(
@@ -294,6 +354,13 @@ def evaluate(args, directory, counts, tasks, connector):
         only=set(tasks),
     )
     if args.db_type == "duckdb":
+        try:
+            connector.verify_unchanged()
+            if verify(args.gt_folder, tasks, EVALUATION_DIR, counts, args.reference_set) != release:
+                raise ValueError("Reference set changed during grading")
+        except BaseException:
+            (directory / "stage2.json").unlink(missing_ok=True)
+            raise
         finish_report(args, directory, tasks, connector.identity(), results)
     return results
 
@@ -301,6 +368,8 @@ def evaluate(args, directory, counts, tasks, connector):
 def main(argv=None, *, stage=None):
     args = parse_args(argv, stage=stage)
     args.table_json = args.table_json.expanduser().absolute()
+    if args.content_reference:
+        args.content_reference = args.content_reference.expanduser().absolute()
     if args.credential:
         args.credential = args.credential.expanduser().absolute()
     if args.duckdb_file:
@@ -333,7 +402,7 @@ def main(argv=None, *, stage=None):
             for name in ("report.json", "stage2.json", "references.json"):
                 (directory / name).unlink(missing_ok=True)
             if args.stage != "2":
-                for name in ("stage1.json", "results.log"):
+                for name in ("stage1.json", "stage1_content.json", "results.log"):
                     (directory / name).unlink(missing_ok=True)
             counts = json.loads(args.table_json.read_bytes())
             if args.db_type == "duckdb" and not args.duckdb_file:
