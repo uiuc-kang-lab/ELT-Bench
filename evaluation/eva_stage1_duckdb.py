@@ -26,6 +26,7 @@ else:
 
 
 RULE = "duckdb-flat-v1"
+SPARSE_RULE = "duckdb-sparse-v1"
 ENCODE = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode
 PROBE = (
     '{"B":"0007","a":12345678901234567890.123,"c":null,"d":"NA"}',
@@ -70,9 +71,9 @@ def _record(text, mongo):
     return {k: ("true" if v else "false") if isinstance(v, bool) else v for k, v in data.items()}
 
 
-def _summary(columns, n, total):
+def _summary(columns, n, total, rule=RULE):
     # Addition retains multiplicity, unlike XOR. Python integers never wrap.
-    stamp = ENCODE([RULE, columns, n, str(total)]).encode()
+    stamp = ENCODE([rule, columns, n, str(total)]).encode()
     return {"columns": list(columns), "rows": n, "sha256": hashlib.sha256(stamp).hexdigest()}
 
 
@@ -95,6 +96,10 @@ def _string_layout(text, names):
     value = r'(null|"[^"\\\x00-\x1f]*")'
     pattern = ",".join(re.escape(ENCODE(k)) + ":" + value for k in obj)
     return re.compile("{" + pattern + "}").fullmatch, positions
+
+
+class _FieldsChanged(ValueError):
+    """A valid flat object has a different field set from earlier records."""
 
 
 def _fingerprint(rows, mongo=False, columns=None):
@@ -122,7 +127,7 @@ def _fingerprint(rows, mongo=False, columns=None):
                 names = tuple(sorted(data))
                 keys = set(names)
             if len(data) != len(names) or data.keys() != keys:
-                raise ValueError("Missing or unexpected record field")
+                raise _FieldsChanged("Missing or unexpected record field")
             if n == 0:
                 layout = _string_layout(text, names)
             row = ENCODE([data[k] for k in names])
@@ -131,6 +136,25 @@ def _fingerprint(rows, mongo=False, columns=None):
     if not names:
         raise ValueError("Cannot infer fields in an empty stream")
     return _summary(names, n, total)
+
+
+def _sparse_fingerprint(rows, mongo=False):
+    """Hash present keys on each row so omitted fields stay distinct from nulls."""
+    names = set()
+    n = total = 0
+    for text in rows:
+        data = _record(text, mongo)
+        names.update(data)
+        row = ENCODE(sorted(data.items()))
+        total += int.from_bytes(hashlib.sha256(row.encode()).digest(), "big")
+        n += 1
+    if not names:
+        raise ValueError("Cannot infer fields in an empty stream")
+    return _summary(sorted(names), n, total, SPARSE_RULE)
+
+
+def _sparse_probe():
+    return _sparse_fingerprint([PROBE[0], '{"a":null,"b":"0007"}'])["sha256"]
 
 
 def _values(cursor):
@@ -170,10 +194,13 @@ def _from_columns(db, table, columns, mongo=False):
     return _summary(keys, n, total)
 
 
-def fingerprint_table(db, name, mongo, columns=None):
+def fingerprint_table(db, name, mongo, columns=None, *, sparse=False):
     table = "main." + identifier("_airbyte_raw_" + name)
     sql = f"SELECT _airbyte_data::VARCHAR FROM {table}"
-    return _fingerprint(_values(db.execute(sql)), mongo, columns)
+    rows = _values(db.execute(sql))
+    if sparse:
+        return _sparse_fingerprint(rows, mongo)
+    return _fingerprint(rows, mongo, columns)
 
 
 def _receipt(stage, task, counts):
@@ -237,7 +264,13 @@ def task_fingerprints(root, task, counts, staged, previous=None):
             if staged:
                 rec = _from_columns(db, k, meta["streams"][k]["columns"], k in mongo)
             else:
-                rec = fingerprint_table(db, k, k in mongo)
+                try:
+                    rec = fingerprint_table(db, k, k in mongo)
+                except _FieldsChanged:
+                    # Some file connectors omit null fields. Only a trusted
+                    # load can select this layout, never a graded attempt.
+                    rec = fingerprint_table(db, k, k in mongo, sparse=True)
+                    rec.update(layout=SPARSE_RULE, probe=_sparse_probe())
             if rec["rows"] != expected:
                 raise ValueError(f"Unexpected row count for {task}.{k}")
             streams[k] = {**rec, "mongo": k in mongo}
@@ -305,6 +338,12 @@ def load(path, pin, tasks, counts):
         if info["config_sha256"] != sha256(config):
             raise ValueError(f"Outdated configuration for {task}")
         for stream in spec.values():
+            if ("layout" in stream or "probe" in stream) and (
+                meta["origin"] != "airbyte"
+                or stream.get("layout") != SPARSE_RULE
+                or stream.get("probe") != _sparse_probe()
+            ):
+                raise ValueError("Incompatible sparse stream fingerprint")
             columns = stream["columns"]
             if (
                 not columns
@@ -320,7 +359,13 @@ def check_task(db, reference):
     result = {}
     for name, expected in reference["streams"].items():
         try:
-            rec = fingerprint_table(db, name, expected["mongo"], expected["columns"])
+            rec = fingerprint_table(
+                db,
+                name,
+                expected["mongo"],
+                expected["columns"],
+                sparse=expected.get("layout") == SPARSE_RULE,
+            )
             matched = all(rec[k] == expected[k] for k in ("columns", "rows", "sha256"))
             result[name] = {
                 "status": "ok" if matched else "changed",

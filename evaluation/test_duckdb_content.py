@@ -112,6 +112,76 @@ class Content(unittest.TestCase):
                 _fingerprint(['{"s":1,"other field":2}']),
             )
 
+    def test_only_trusted_loads_can_pin_missing_fields_per_row(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        import eva_stage1_duckdb as receipts
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        dbfile = root / "trains.duckdb"
+        counts = {"trains": {"train": 3}}
+        rows = [
+            '{"id":1,"A":"NA","_ab_source_file_url":"one"}',
+            '{"id":2,"a":null}',
+            '{"id":3}',
+        ]
+        with duckdb.connect(str(dbfile)) as db:
+            db.execute("CREATE TABLE _airbyte_raw_train (_airbyte_data JSON)")
+            db.executemany("INSERT INTO _airbyte_raw_train VALUES (?)", [(r,) for r in rows])
+            with self.assertRaisesRegex(ValueError, "Missing"):
+                fingerprint_table(db, "train", False)
+        record = receipts.build(root, ["trains"], counts, staged=False, version="pilot")
+        manifest = root / "manifest.json"
+
+        def reload():
+            manifest.write_text(json.dumps(record))
+            return receipts.load(manifest, receipts.sha256(manifest), ["trains"], counts)
+
+        reference = reload()["tasks"]["trains"]
+        stream = record["tasks"]["trains"]["streams"]["train"]
+        self.assertEqual(stream["columns"], ["a", "id"])
+        self.assertEqual(stream["layout"], receipts.SPARSE_RULE)
+        with duckdb.connect(str(dbfile)) as db:
+            self.assertTrue(check_task(db, reference)["match"])
+            db.execute("DELETE FROM _airbyte_raw_train")
+            db.executemany(
+                "INSERT INTO _airbyte_raw_train VALUES (?)",
+                [(rows[2],), (rows[1],), ('{"a":"NA","ID":1}',)],
+            )
+            self.assertTrue(check_task(db, reference)["match"])
+            for changed in [
+                '{"id":3,"a":null}',
+                '{"id":3,"A":"NA"}',
+                '{"id":2,"a":null}',
+                '{"id":3,"extra":1}',
+                '{"id":3,"a":{}}',
+                '{"id":3,"ID":3}',
+            ]:
+                db.execute("DELETE FROM _airbyte_raw_train")
+                db.executemany(
+                    "INSERT INTO _airbyte_raw_train VALUES (?)",
+                    [(rows[0],), (rows[1],), (changed,)],
+                )
+                self.assertFalse(check_task(db, reference)["match"])
+            db.execute("DELETE FROM _airbyte_raw_train")
+            db.executemany(
+                "INSERT INTO _airbyte_raw_train VALUES (?)",
+                [(rows[0],), ('{"id":2}',), ('{"id":3,"a":null}',)],
+            )
+            self.assertFalse(check_task(db, reference)["match"])
+        for item, key in ((record, "origin"), (stream, "layout"), (stream, "probe")):
+            old = item[key]
+            item[key] = "staged" if key == "origin" else "changed"
+            with self.assertRaisesRegex(ValueError, "sparse"):
+                reload()
+            item[key] = old
+        with self.assertRaises(ValueError):
+            receipts._sparse_fingerprint([])
+        with self.assertRaises(ValueError):
+            receipts._sparse_fingerprint([rows[1], rows[2], '{"id":1,"a":{}}'])
+
     def test_pinned_reuse_never_rescans_unchanged_or_skips_changed_content(self):
         import json
         import tempfile
