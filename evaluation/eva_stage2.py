@@ -1,15 +1,4 @@
-"""
-Stage-2 evaluator (merged, warehouse-agnostic).
-
-This single file combines:
-  * the original driver plumbing from `eva_stage2_sf.py`
-    (results.log parsing, per-table query+CSV cache, stage2.json reporting) —
-    with all warehouse access delegated to `db_connectors.get_connector`,
-    so the same logic runs against snowflake, databricks, or redshift, and
-  * the refined column comparator from `eva_stage2_sf_refined.py`
-    (numeric coercion + relative/absolute tolerance + NaN-aware compare),
-
-so there is no monkey-patching and no dependency between modules.
+"""Stage 2 reads fresh warehouse results and compares them with a selected release.
 
 What the refined comparator fixes
 ---------------------------------
@@ -40,14 +29,13 @@ column).
 
 Usage
 -----
-    python eva_stage2_new.py --folder <name> --db_type databricks \
+    python eva_stage2.py --folder <name> --db_type databricks \
         [--database elt_claude_v5] [--gt_folder gt_v5_databricks] \
         [--credential ./databricks_credential.json]
 """
 
-import argparse
 import json
-import os
+from pathlib import Path
 import re
 from decimal import Decimal, InvalidOperation
 
@@ -71,19 +59,12 @@ def read_json(file_path):
 # for each table's unique key. Before comparing, both the ground-truth and
 # candidate CSVs are re-sorted by these keys so the comparison no longer
 # depends on the (fragile) ORDER BY row order produced by each query.
-_SORT_KEY_CANDIDATES = ["./sort_key.json", "sort_key.json"]
-SORT_KEY_PATH = next((p for p in _SORT_KEY_CANDIDATES if os.path.exists(p)),
-                     "./sort_key.json")
+SORT_KEY_PATH = Path(__file__).resolve().with_name("sort_key.json")
 
 
-def load_sort_keys(path: str = None) -> dict:
-    """Load the {db: {table: [key columns]}} map from sort_key.json."""
-    path = path or SORT_KEY_PATH
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+def load_sort_keys(path=None) -> dict:
+    """A missing or malformed key map must stop the evaluation."""
+    return read_json(path or SORT_KEY_PATH)
 
 
 # Loaded once at import; sort keys are static for a run.
@@ -290,111 +271,82 @@ def check_corretness(df_gt: pd.DataFrame, df: pd.DataFrame, rule: str = "typed")
 # --------------------------------------------------------------------------
 # Driver (from eva_stage2_sf.py)
 # --------------------------------------------------------------------------
-def evaluate_stage2(folder, connector, database="elt", gt_folder="gt_snowflake", rule="typed"):
-    """`connector` is a db_connectors.BaseConnector (snowflake / databricks /
-    redshift); all warehouse access goes through it. Schemas that stage 1
-    marked 'Skipped:' or 'Error:' are not evaluated (Success lines only)."""
-    schemas = []
-    with open(f'./agent_results/{folder}/results.log', 'r') as f:
-        for line in f:
-            s = line.split(' ')
-            if s[0] == 'Success:':
-                schemas.append(s[1])
-    # NOTE: the original eva_stage2_sf.py hard-coded `schemas = ['donor']`
-    # here, overriding the results.log parsing above. That was a debug
-    # override; left commented so full evaluation runs over all schemas.
-    # schemas = ['donor']
+def read_comparison_csv(path):
+    return pd.read_csv(path,dtype=str,keep_default_na=True)
 
-    gt_root = (
-        gt_folder
-        if os.path.isabs(gt_folder)
-        else os.path.join("./agent_results", gt_folder)
-    )
 
+def compare_frames(gold, actual, keys, rule="typed"):
+    return check_corretness(sort_by_keys(gold,keys),sort_by_keys(actual,keys),rule)
+
+
+def evaluate_stage2(folder, connector, database="elt", gt_folder="gt_snowflake", rule="typed", *, only=None):
+    """Read the current warehouse for every successful Stage 1 task."""
+    # ELT-Environment also loads just the comparison functions by file path.
+    if __package__:
+        from .evaluation_io import atomic_output, result_directory
+    else:
+        from evaluation_io import atomic_output, result_directory
+
+    directory = result_directory(folder)
+    gt_root = (Path("agent_results") / gt_folder).resolve()
+    if directory == gt_root or directory in gt_root.parents or gt_root in directory.parents:
+        raise ValueError("Keep ground truth and results in separate directories")
+    out_path = directory / "stage2.json"
+    (directory / "report.json").unlink(missing_ok=True)
     results = {}
-    out_path = f'./agent_results/{folder}/stage2.json'
 
     def flush():
-        # Rewrite the full JSON after every table so a crash mid-run still
-        # leaves a valid, up-to-date file.
-        with open(out_path, 'w') as f:
-            json.dump(results, f, indent=2)
+        with atomic_output(out_path) as pending:
+            pending.write_text(json.dumps(results), encoding="utf-8")
+
+    # A repeat evaluation with no passing tasks must not report prior successes.
+    flush()
+    with (directory / "results.log").open() as log:
+        schemas = [line.split()[1] for line in log if line.startswith("Success: ")]
 
     for schema in schemas:
-        # Tables to evaluate = the ground-truth tables for this schema. (The
-        # original eva_sql/ query directory was empty/unavailable, so the table
-        # list is driven from the GT CSVs instead.)
-        gt_schema_dir = os.path.join(gt_root, schema)
-        if not os.path.isdir(gt_schema_dir):
+        if only is not None and schema not in only:
             continue
-        tables = [f.name for f in os.scandir(gt_schema_dir) if f.is_file() and f.name.endswith('.csv')]
-        results.setdefault(schema, {})
-
-        for table in tables:
-            table = table.split('.')[0]
+        if Path(schema).name != schema or schema in (".", ".."):
+            raise ValueError("Invalid task in Stage 1 log")
+        gt_dir = gt_root / schema
+        tables = sorted(p for p in gt_dir.glob("*.csv") if p.is_file())
+        if not tables:
+            raise FileNotFoundError(f"No reference CSVs for {schema}")
+        target = directory / schema
+        if target.is_symlink():
+            raise ValueError("Unexpected link in results directory")
+        target.mkdir(exist_ok=True)
+        results[schema] = {}
+        for reference in tables:
+            table = reference.stem
+            output = target / reference.name
+            output.unlink(missing_ok=True)
             try:
-                if not os.path.exists(f'./agent_results/{folder}/{schema}/{table}.csv'):
-                    # Evaluation SQL uses a warehouse-neutral schema.table
-                    # layout. The connector maps that logical name to the
-                    # warehouse's physical namespace before execution.
-                    sql_path = f'./sql/{schema}/{table}.sql'
-                    if os.path.exists(sql_path):
-                        with open(sql_path, 'r') as f:
-                            query = f.read()
-                        df = connector.query_evaluation_sql(query, database)
-                    else:
-                        df = connector.fetch_table(database, schema, table)
-                    os.makedirs(f'./agent_results/{folder}/{schema}', exist_ok=True)
-                    df.to_csv(f'./agent_results/{folder}/{schema}/{table}.csv', index=False)
-                # Read BOTH sides from the materialized CSV as strings. This makes
-                # the comparison deterministic and independent of how pandas would
-                # infer dtypes for a freshly-fetched dataframe vs a re-read file
-                # (the source of the movies_4 fetch-vs-CSV inconsistency, and of
-                # int-vs-float `5`/`5.0` style flukes). check_corretness still
-                # numeric-coerces columns and compares with rtol=1e-2, so numbers
-                # (5 vs 5.0, 33.333333 vs 33.33333333) still match within tolerance.
-                df = pd.read_csv(f'./agent_results/{folder}/{schema}/{table}.csv',
-                                 dtype=str, keep_default_na=True)
-                df_gt = pd.read_csv(os.path.join(gt_schema_dir, f"{table}.csv"),
-                                    dtype=str, keep_default_na=True)
-                # Re-sort both sides by the table's unique key before compare,
-                # so the result no longer depends on the query's row order.
+                sql = Path("sql") / schema / f"{table}.sql"
+                with atomic_output(output) as pending:
+                    connector.export_mart(
+                        database, schema, table, sql.read_text() if sql.is_file() else None, pending,
+                    )
+                # Compare both CSVs as text, regardless of the driver types.
+                df = read_comparison_csv(output)
+                df_gt = read_comparison_csv(reference)
                 keys = table_keys(schema, table)
-                df_gt = sort_by_keys(df_gt, keys)
-                df = sort_by_keys(df, keys)
-                res = check_corretness(df_gt, df, rule)
-                res['sort_keys'] = keys
+                res = compare_frames(df_gt, df, keys, rule)
+                res["sort_keys"] = keys
                 results[schema][table] = res
-            except Exception as e:
-                results[schema][table] = {"status": "error", "error": str(e)}
+            except Exception as exc:
+                results[schema][table] = {"status": "error", "error": str(exc)}
+            finally:
+                df_gt = df = None
             flush()
 
     return results
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Stage2 evaluator (warehouse-agnostic driver + "
-                    "refined 0E-N decimal-aware comparator).")
-    parser.add_argument("--folder", required=True,
-                        help="agent_results subfolder containing results.log")
-    parser.add_argument("--db_type", default="snowflake",
-                        choices=["snowflake", "databricks", "redshift"])
-    parser.add_argument("--database", default="elt",
-                        help="Database/catalog holding the agent's task schemas")
-    parser.add_argument("--gt_folder", default="gt_snowflake",
-                        help="agent_results subfolder holding the ground-truth CSVs "
-                             "(default: gt_snowflake)")
-    parser.add_argument("--credential", default="./snowflake_credential.json",
-                        help="Path to JSON credential for the chosen db_type")
-    parser.add_argument("--rule", default="typed", choices=["typed", "rtol"],
-                        help="numeric comparison: type-aware (default) or the "
-                             "previous 1%% relative tolerance")
-    args = parser.parse_args()
-
-    from db_connectors import get_connector
-    connector = get_connector(args.db_type, read_json(args.credential))
-    try:
-        evaluate_stage2(args.folder, connector, args.database, args.gt_folder, args.rule)
-    finally:
-        connector.close()
+    if __package__:
+        from .eva import main
+    else:
+        from eva import main
+    main(stage="2")
