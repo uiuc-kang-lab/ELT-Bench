@@ -11,6 +11,7 @@ from pathlib import Path
 import duckdb
 import yaml
 from duckdb_gold import build_task
+from duckdb_project_sql import prepare
 from duckdb_reference_sql import draft, parse_root, translate
 from duckdb_sources import Assets, selected, sources, stage_task
 from freeze_duckdb import contract, freeze, verify
@@ -51,6 +52,78 @@ class References(unittest.TestCase):
 
     def build(self):
         return build_task(self.src, self.sql, self.out, "tiny", self.counts, evaluation=self.e)
+
+    def test_project_drafts_inline_declared_dependencies(self):
+        project = self.root / "project"
+        for directory in ("models", "target", ".history", "staging"):
+            (project / directory).mkdir(parents=True)
+        (project / "models/final.sql").write_text(
+            "SELECT f.identifier, s.cost FROM {{ ref('family') }} f "
+            "JOIN staging.stg_original s USING(identifier)"
+        )
+        (project / "target/final.sql").write_text("SELECT * FROM invalid")
+        (project / ".history/final.sql").write_text("SELECT * FROM invalid")
+        (project / "models/family.sql").write_text(
+            "WITH ids AS (SELECT identifier FROM {{ var('original') }}) SELECT * FROM ids"
+        )
+        (project / "staging/stg_original.sql").write_text(
+            "SELECT legacy.* FROM {{source('raw', 'legacy')}}"
+        )
+        spec = {
+            "task": "tiny",
+            "label": "related",
+            "dialect": "duckdb",
+            "root": str(project),
+            "sources": {"var.original": "source", "raw.legacy": "source"},
+        }
+        out = self.root / "drafts"
+        (item,) = prepare([spec], out, {"tiny": self.counts}, evaluation=self.e)
+        self.assertEqual(item["status"], "draft")
+        self.assertEqual(item["streams"], ["source"])
+        self.assertEqual(len(item["files"]), 3)
+        self.assertEqual(json.loads((out / "inventory.json").read_text()), [item])
+        draft = out / "related/tiny/final.sql"
+        self.assertEqual(hashlib.sha256(draft.read_bytes()).hexdigest(), item["duckdb_sha256"])
+        self.stage()
+        with duckdb.connect(str(self.src / "tiny/sources.duckdb"), read_only=True) as db:
+            self.assertCountEqual(
+                db.execute(draft.read_text()).fetchall(),
+                [("0007", "9007199254740993.123"), ("NA", "0")],
+            )
+        with self.assertRaises(ValueError):
+            build_task(self.src, out / "related", self.out, "tiny", self.counts, evaluation=self.e)
+        with self.assertRaises(FileExistsError):
+            prepare([spec], out, {"tiny": self.counts}, evaluation=self.e)
+
+    def test_project_drafts_fail_closed(self):
+        spec = {"task": "tiny", "label": "related", "dialect": "duckdb", "root": str(self.sql)}
+        for i, query in enumerate(
+            (
+                "select * from {{ ref('final') }}",
+                "select * from staging.unknown",
+                "select {{ run_query('BAD') }} from raw.source",
+                "select * from answer.final",
+                "select * from main.source; drop table source",
+                "select * from read_csv('file')",
+                "select 1",
+                "select * from foo.bar.source",
+            )
+        ):
+            with self.subTest(query=query):
+                self.table.write_text(query)
+                out = self.root / f"bad-{i}"
+                (item,) = prepare([spec], out, {"tiny": self.counts}, evaluation=self.e)
+                self.assertEqual(item["status"], "needs_review")
+                self.assertFalse(list(out.rglob("*.sql")))
+        for override in ({"label": ".."}, {"sources": {"raw.x": "answers"}}):
+            with self.assertRaises(ValueError):
+                prepare(
+                    [dict(spec, **override)], self.out, {"tiny": self.counts}, evaluation=self.e
+                )
+        (self.sql / "final.sql").write_text("SELECT * FROM raw.source")
+        (item,) = prepare([spec], self.out, {"tiny": self.counts}, evaluation=self.e)
+        self.assertIn("ambiguous", item["reason"])
+        self.assertFalse(list(self.out.rglob("*.sql")))
 
     def test_existing_roster(self):
         base = Path(__file__).resolve().parent

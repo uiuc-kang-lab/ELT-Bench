@@ -34,6 +34,29 @@ python evaluation/duckdb_reference_sql.py \
 
 The importer parses each implementation independently without executing it. It records missing files, rejected inputs, source dependencies and hashes in `drafts/inventory.json`. It supports literal `{{ source('raw', 'stream') }}` expressions. Compile custom dbt projects in a trusted environment first. Use an original source query for each model, inlining intermediate models as CTEs if necessary. The tool accepts a single read-only query over declared inputs.
 
+### Related projects with multiple SQL files
+
+For independent benchmark implementations that use intermediate models, supply a private JSON list. Set each root to the project's SQL directory. The label identifies the source project. Map a source only after checking its identity against the task. For example, if a project reads `raw.orders_data` and `{{ var('orders_input') }}` for the same declared stream `orders`, use the following structure with the actual task and paths.
+
+```json
+[
+  {
+    "task": "task_name",
+    "label": "review-example",
+    "root": "/private/project/models",
+    "dialect": "duckdb",
+    "sources": {"raw.orders_data": "orders", "var.orders_input": "orders"}
+  }
+]
+```
+
+```sh
+python evaluation/duckdb_project_sql.py --projects "$WORK/projects.json" \
+  --output "$WORK/project-drafts"
+```
+
+The resolver finds matching model filenames and inlines their dependencies as CTEs. It handles literal `ref`, `source` and mapped `var` calls, skips build folders, and never runs project code. It records input file hashes, bindings, stream names, draft hashes and review failures in `inventory.json`. Check every `missing` and `needs_review` entry. A matching filename or a successful translation provides no guarantee that two benchmarks share the same specification, filters or raw fields. Use only authorized reference projects. Keep answer exports, evaluation queries and agent submissions out of the project roots.
+
 ## 3. Review each transformation
 
 Read the task definition and source schema. Check grain, joins, null handling, dates, decimal precision and tie-breaking. Where SQL is missing, write a new implementation from those specifications. Record the reasoning behind disagreements between dialects. Keep reviewed queries under `$WORK/reviewed/<task>/<model>.sql`. Use DuckDB syntax over `main` source tables. Keep these files separate from the generated drafts.
