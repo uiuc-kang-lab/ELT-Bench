@@ -7,6 +7,7 @@ from eva_stage1_duckdb import (
     PROBE,
     _fingerprint,
     _from_columns,
+    _record,
     check_task,
     fingerprint_table,
 )
@@ -34,6 +35,48 @@ class Content(unittest.TestCase):
             _fingerprint(['{"x":1,"_id":"gen"}'], mongo=True), _fingerprint(['{"X":"1"}'])
         )
         self.assertNotEqual(_fingerprint(['{"x":1,"_id":"gen"}']), _fingerprint(['{"x":1}']))
+
+    def test_optimized_string_rows_match_strict_decoder(self):
+        import json
+        import random
+        from unittest.mock import patch
+
+        rng = random.Random(42)
+        words = ["", "null", None, "a,b", "00033", "n/a", "🍁", "e\u0301", "\u2028", "'"]
+        streams = []
+        for count in (1, 3, 9, 33):
+            fields = [f"F.[{n}]" for n in range(count)]
+            rng.shuffle(fields)
+            records = []
+            for _ in range(85):
+                data = {key: rng.choice(words) for key in fields}
+                records.append(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+            for value in [True, False, 987654321, 0.001, "a\nb", '"', "\\", "\t", "\x00"]:
+                data[fields[0]] = value
+                records.append(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
+            streams.append(records)
+        for records in streams:
+            with patch("eva_stage1_duckdb._string_layout", return_value=None):
+                strict = _fingerprint(records)
+            self.assertEqual(_fingerprint(records), strict)
+            self.assertEqual(_fingerprint(records, columns=strict["columns"]), strict)
+            self.assertNotEqual(_fingerprint(records[:-1]), strict)
+        one = '{"a":"1","B":null}'
+        with patch("eva_stage1_duckdb._record", wraps=_record) as decoder:
+            _fingerprint([one] * 100)
+            self.assertEqual(decoder.call_count, 1)
+        for invalid in (
+            '{"a":"1","B":"x\n"}',
+            '{"a":"1","b":null,"B":null}',
+            '{"a":"1","B":null}x',
+            '{"a":{},"B":null}',
+            '{"a":"1","C":null}',
+            '{"a":"1","B":"\\q"}',
+            None,
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises((ValueError, TypeError)):
+                _fingerprint([one, invalid])
+        self.assertNotEqual(_fingerprint([one, one]), _fingerprint([one, one.replace("1", "2")]))
 
     def test_ambiguous_or_missing_data_never_becomes_an_empty_pass(self):
         for record in ('{"id":2,"ID":2}', None, '{"x":NaN}', "{}", "[]", '{"x":[2]}', "{"):

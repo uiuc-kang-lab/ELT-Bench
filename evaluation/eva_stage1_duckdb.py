@@ -76,18 +76,56 @@ def _summary(columns, n, total):
     return {"columns": list(columns), "rows": n, "sha256": hashlib.sha256(stamp).hexdigest()}
 
 
+def _string_layout(text, names):
+    """Recognize a fixed set of keys with unescaped strings or nulls only.
+
+    A full match proves the values are already in the canonical encoding. A
+    different layout, escapes, numbers and booleans use the strict JSON path.
+    Compile once after the decoder has validated the first row's field names.
+    """
+    if len(text) > 4096 or len(names) > 32:
+        return None
+    obj = json.loads(text, parse_int=str, parse_float=str)
+    if len(obj) != len(names) or ENCODE(obj) != text:
+        return None
+    order = {key.casefold(): i for i, key in enumerate(obj, 1)}
+    if set(order) != set(names):
+        return None
+    positions = tuple(order[k] for k in names)
+    value = r'(null|"[^"\\\x00-\x1f]*")'
+    pattern = ",".join(re.escape(ENCODE(k)) + ":" + value for k in obj)
+    return re.compile("{" + pattern + "}").fullmatch, positions
+
+
 def _fingerprint(rows, mongo=False, columns=None):
     names = tuple(columns) if columns else None
     keys = set(names) if names else None
     n = total = 0
+    layout = None
+    failures = 0
     for text in rows:
-        data = _record(text, mongo)
-        if names is None:
-            names = tuple(sorted(data))
-            keys = set(names)
-        if len(data) != len(names) or data.keys() != keys:
-            raise ValueError("Missing or unexpected record field")
-        row = ENCODE([data[k] for k in names])
+        result = None
+        if layout is not None and text is not None:
+            match, positions = layout
+            if "\\" not in text:
+                result = match(text)
+            if not result:
+                failures += 1
+                if failures >= 32 and failures * 2 > n:
+                    layout = None
+        if result:
+            values = result.group(*positions) if len(positions) > 1 else (result[1],)
+            row = "[" + ",".join(values) + "]"
+        else:
+            data = _record(text, mongo)
+            if names is None:
+                names = tuple(sorted(data))
+                keys = set(names)
+            if len(data) != len(names) or data.keys() != keys:
+                raise ValueError("Missing or unexpected record field")
+            if n == 0:
+                layout = _string_layout(text, names)
+            row = ENCODE([data[k] for k in names])
         total += int.from_bytes(hashlib.sha256(row.encode()).digest(), "big")
         n += 1
     if not names:
