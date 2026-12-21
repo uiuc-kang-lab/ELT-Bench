@@ -55,7 +55,11 @@ DECODE = json.JSONDecoder(
 ).decode
 
 
-def _record(text, mongo):
+class _FieldsChanged(ValueError):
+    """A valid flat object has a different field set from earlier records."""
+
+
+def _record(text, mongo, *, sparse=False):
     if text is None:
         raise ValueError("Missing record payload")
     obj = DECODE(text)
@@ -66,8 +70,10 @@ def _record(text, mongo):
         for k, v in obj.items()
         if not k.startswith(("_airbyte_", "_ab_")) and not (mongo and k == "_id")
     }
-    if not data or any(isinstance(v, (list, dict)) for v in data.values()):
-        raise ValueError("Expected a nonempty flat record")
+    if not data and not sparse:
+        raise _FieldsChanged("Missing record fields")
+    if any(isinstance(v, (list, dict)) for v in data.values()):
+        raise ValueError("Expected a flat record")
     return {k: ("true" if v else "false") if isinstance(v, bool) else v for k, v in data.items()}
 
 
@@ -96,10 +102,6 @@ def _string_layout(text, names):
     value = r'(null|"[^"\\\x00-\x1f]*")'
     pattern = ",".join(re.escape(ENCODE(k)) + ":" + value for k in obj)
     return re.compile("{" + pattern + "}").fullmatch, positions
-
-
-class _FieldsChanged(ValueError):
-    """A valid flat object has a different field set from earlier records."""
 
 
 def _fingerprint(rows, mongo=False, columns=None):
@@ -143,7 +145,10 @@ def _sparse_fingerprint(rows, mongo=False):
     names = set()
     n = total = 0
     for text in rows:
-        data = _record(text, mongo)
+        # The logical row may be empty after discarding connector metadata.
+        # Hash it as [] and retain its multiplicity. Require at least one
+        # named data field across the stream before accepting the layout.
+        data = _record(text, mongo, sparse=True)
         names.update(data)
         row = ENCODE(sorted(data.items()))
         total += int.from_bytes(hashlib.sha256(row.encode()).digest(), "big")

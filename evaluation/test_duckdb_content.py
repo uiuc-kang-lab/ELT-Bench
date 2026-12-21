@@ -194,6 +194,39 @@ class Content(unittest.TestCase):
                 fingerprint_table(db, "sample", False), _fingerprint([original] * 151)
             )
 
+    def test_metadata_only_row_is_counted_in_a_trusted_sparse_stream(self):
+        import eva_stage1_duckdb as receipts
+
+        # A completely blank input row can become just a generated Mongo ID.
+        empty = '{"_id":"generated"}'
+        row = '{"x":2}'
+        with duckdb.connect() as db:
+            db.execute("CREATE TABLE _airbyte_raw_sample (_airbyte_data JSON)")
+            db.executemany("INSERT INTO _airbyte_raw_sample VALUES (?)", [(empty,), (row,)])
+            with self.assertRaises(receipts._FieldsChanged):
+                fingerprint_table(db, "sample", True)
+            expected = fingerprint_table(db, "sample", True, sparse=True)
+            self.assertEqual(expected["columns"], ["x"])
+            self.assertEqual(expected["rows"], 2)
+            expected.update(layout=receipts.SPARSE_RULE, mongo=True)
+            reference = {"streams": {"sample": expected}}
+            self.assertTrue(check_task(db, reference)["match"])
+            db.execute(
+                "UPDATE _airbyte_raw_sample SET _airbyte_data=? WHERE rowid=0",
+                ['{"_id":"regenerated"}'],
+            )
+            self.assertTrue(check_task(db, reference)["match"])
+            for changed in ['{"x":null}', row, '{"extra":3}', "[]", "null", None]:
+                db.execute(
+                    "UPDATE _airbyte_raw_sample SET _airbyte_data=? WHERE rowid=0", [changed]
+                )
+                self.assertFalse(check_task(db, reference)["match"])
+            db.execute("DELETE FROM _airbyte_raw_sample WHERE rowid=0")
+            self.assertFalse(check_task(db, reference)["match"])
+        for rows in [[empty], ["{}", empty], [row, '{"x":[1]}']]:
+            with self.assertRaises(ValueError):
+                receipts._sparse_fingerprint(rows, mongo=True)
+
     def test_only_trusted_loads_can_pin_missing_fields_per_row(self):
         import json
         import tempfile
